@@ -10,7 +10,9 @@ import asyncio
 import os
 import re
 import shutil
+import subprocess
 import tempfile
+import threading
 import uuid
 
 import yt_dlp
@@ -357,6 +359,53 @@ def start_health_server():
     print(f"Health server listening on port {port}")
 
 
+def _ensure_pot_helper():
+    """يجهّز مساعد يوتيوب (deno + سكربت PO-token) في الخلفية. لو فشل، البوت يفضل شغال عادي."""
+    try:
+        import urllib.request
+        import zipfile
+
+        deno_bin = os.path.expanduser("~/.local/bin")
+        deno = os.path.join(deno_bin, "deno")
+        os.makedirs(deno_bin, exist_ok=True)
+        if not os.path.isfile(deno):
+            print("pot: downloading deno...")
+            urllib.request.urlretrieve(
+                "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip",
+                "/tmp/deno.zip",
+            )
+            with zipfile.ZipFile("/tmp/deno.zip") as z:
+                z.extractall(deno_bin)
+            os.chmod(deno, 0o755)
+        os.environ["PATH"] = deno_bin + os.pathsep + os.environ.get("PATH", "")
+        src_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pot-server")
+        pot_dir = os.path.expanduser("~/pot-server")
+        if not os.path.isfile(os.path.join(pot_dir, "build", "generate_once.js")):
+            shutil.copytree(src_dir, pot_dir, dirs_exist_ok=True)
+        if not os.path.isdir(os.path.join(pot_dir, "node_modules")):
+            print("pot: deno install (دقيقة أو اتنين)...")
+            subprocess.run(
+                [deno, "install", "--allow-scripts=npm:canvas"],
+                cwd=pot_dir, timeout=900,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        print("pot helper ready ✅")
+    except Exception as e:
+        print(f"pot helper setup failed (youtube may stay blocked): {e}")
+
+
+def _start_side_services():
+    """يشغّل بوت الوظايف في ثريد لوحده + يجهّز مساعد يوتيوب، من غير ما يوقّف بوت الفيديو."""
+    try:
+        import jobs_bot
+        if os.environ.get("JOBS_BOT_TOKEN", "").strip():
+            threading.Thread(target=jobs_bot.run_jobs_bot, daemon=True).start()
+            print("jobs bot thread started")
+    except Exception as e:
+        print(f"jobs bot failed to start: {e}")
+    threading.Thread(target=_ensure_pot_helper, daemon=True).start()
+
+
 def main():
     if BOT_TOKEN == "PASTE_YOUR_BOT_TOKEN_HERE" or not BOT_TOKEN.strip():
         print("=" * 50)
@@ -366,6 +415,7 @@ def main():
         return
 
     start_health_server()
+    _start_side_services()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CallbackQueryHandler(handle_quality, pattern=r"^q\|"))

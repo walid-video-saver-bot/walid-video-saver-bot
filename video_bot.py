@@ -28,7 +28,7 @@ from telegram.ext import (
 #  (هتجيبه من @BotFather على تيليجرام - شوف ملف التعليمات)
 #  مثال: BOT_TOKEN = "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxx"
 # ============================================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
+BOT_TOKEN = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
 
 # حد تيليجرام لإرسال الملفات من البوتات: 50 ميجابايت
 MAX_FILE_SIZE = 49 * 1024 * 1024
@@ -60,8 +60,22 @@ def download_video(url: str, work_dir: str) -> str:
         "socket_timeout": 30,
         "retries": 3,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    # يوتيوب بيعمل bot-check على سيرفرات الكلاود، فنجرّب clients مختلفة
+    clients = [None, "mweb", "tv", "android", "web_safari"]
+    last_err = None
+    for client in clients:
+        opts = dict(ydl_opts)
+        if client:
+            opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            break
+        except Exception as e:
+            last_err = e
+            print(f"download failed with player_client={client}: {e}")
+    else:
+        raise last_err
 
     for name in os.listdir(work_dir):
         if name.startswith("video."):

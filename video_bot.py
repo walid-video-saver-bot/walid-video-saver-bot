@@ -3,7 +3,7 @@
 """
 بوت تيليجرام لتحميل الفيديوهات
 ابعتله لينك فيديو من يوتيوب أو تيك توك أو انستجرام أو فيسبوك أو X (تويتر)
-وهو هيحمّل الفيديو ويبعتهولك في الشات على طول.
+وهو يديك اختيارات الجودة ويحمّل اللي تختاره ويبعتهولك في الشات.
 """
 
 import asyncio
@@ -11,12 +11,14 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 
 import yt_dlp
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -24,9 +26,7 @@ from telegram.ext import (
 )
 
 # ============================================================
-#  حط توكن البوت بتاعك هنا بين علامتي التنصيص
-#  (هتجيبه من @BotFather على تيليجرام - شوف ملف التعليمات)
-#  مثال: BOT_TOKEN = "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxx"
+#  التوكن بييجي من متغيرات البيئة في الاستضافة (مش محفوظ في الكود)
 # ============================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "PASTE_YOUR_BOT_TOKEN_HERE")
 
@@ -38,35 +38,83 @@ DOWNLOAD_TIMEOUT = 600
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
+# اختيارات الجودة اللي بتظهر كأزرار
+QUALITY_CHOICES = [
+    ("best", "⭐ أعلى جودة"),
+    ("720", "📺 متوسطة 720p"),
+    ("480", "📱 خفيفة 480p"),
+    ("audio", "🎵 صوت بس"),
+]
 
-def download_video(url: str, work_dir: str) -> str:
-    """يحمّل الفيديو ويرجع مسار الملف. بيشتغل في thread منفصل."""
-    outtmpl = os.path.join(work_dir, "video.%(ext)s")
-    ydl_opts = {
-        # نحاول نجيب أحسن جودة mp4 تحت 50 ميجا، ولو مفيش نجيب أحسن جودة
-        # وهنفحص الحجم بعدين
-        "format": (
-            "best[filesize<50M][ext=mp4]/"
-            "best[filesize<50M]/"
-            "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
-            "bv*[height<=720]+ba/"
-            "best[ext=mp4]/best"
-        ),
-        "merge_output_format": "mp4",
-        "outtmpl": outtmpl,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 30,
-        "retries": 3,
-    }
-    # يوتيوب بيعمل bot-check على سيرفرات الكلاود، فنجرّب clients مختلفة
-    clients = [None, "mweb", "tv", "android", "web_safari"]
-    last_err = None
-    for client in clients:
-        opts = dict(ydl_opts)
+# فورمات yt-dlp لكل اختيار (mp4 مفضل عشان يشتغل على كل الأجهزة)
+FORMAT_SELECTORS = {
+    "best": (
+        "best[filesize<50M][ext=mp4]/best[filesize<50M]/"
+        "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best[ext=mp4]/best"
+    ),
+    "720": (
+        "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/"
+        "best[height<=720][ext=mp4]/best[height<=720]/best"
+    ),
+    "480": (
+        "bv*[height<=480][ext=mp4]+ba[ext=m4a]/bv*[height<=480]+ba/"
+        "best[height<=480][ext=mp4]/best[height<=480]/best"
+    ),
+    "audio": "bestaudio[ext=m4a]/bestaudio/best",
+}
+
+# ترتيب التنزيل التلقائي لو الملف طلع أكبر من 50 ميجا
+FALLBACK_ORDER = {"best": ["best", "720", "480", "audio"], "720": ["720", "480", "audio"], "480": ["480", "audio"], "audio": ["audio"]}
+
+# يوتيوب بيعمل bot-check على سيرفرات الكلاود، فبنجرب clients كتير بالترتيب
+YOUTUBE_CLIENTS = [
+    None, "mweb", "tv", "android", "web_safari",
+    "ios", "web_embedded", "tv_embedded", "android_vr", "web_creator",
+]
+
+BASE_YDL_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "noplaylist": True,
+    "socket_timeout": 30,
+    "retries": 3,
+}
+
+
+def _opts_with_client(extra):
+    """يرجع نسخ من خيارات yt-dlp مع إضافة خيارات معينة، وكل مرة client مختلف ليوتيوب."""
+    for client in YOUTUBE_CLIENTS:
+        opts = dict(BASE_YDL_OPTS)
+        opts.update(extra)
         if client:
             opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+        yield client, opts
+
+
+def get_video_title(url: str) -> str:
+    """يجيب اسم الفيديو (وبيتأكد إن اللينك شغال) من غير تحميل."""
+    last_err = None
+    for client, opts in _opts_with_client({"skip_download": True}):
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            return (info or {}).get("title") or "فيديو"
+        except Exception as e:
+            last_err = e
+            print(f"info failed with player_client={client}: {e}")
+    raise last_err
+
+
+def download_video(url: str, work_dir: str, choice: str) -> str:
+    """يحمّل الفيديو/الصوت بالجودة المطلوبة ويرجع مسار الملف."""
+    outtmpl = os.path.join(work_dir, "video.%(ext)s")
+    selector = FORMAT_SELECTORS.get(choice, FORMAT_SELECTORS["best"])
+    last_err = None
+    for client, opts in _opts_with_client({
+        "format": selector,
+        "merge_output_format": "mp4",
+        "outtmpl": outtmpl,
+    }):
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])
@@ -83,11 +131,24 @@ def download_video(url: str, work_dir: str) -> str:
     raise RuntimeError("الملف اتنزّل بس مش لاقيه")
 
 
-async def send_action_loop(chat, stop_event: asyncio.Event):
-    """يفضل يبعت 'جاري التحميل...' لحد ما الفيديو يجهز."""
+def download_with_fallback(url: str, work_dir: str, choice: str):
+    """يحمّل بالجودة المطلوبة، ولو الملف أكبر من حد تيليجرام ينزّل لجودة أقل لوحده.
+    يرجع (مسار الملف، الجودة اللي اتنزّل بيها فعلاً)."""
+    for current in FALLBACK_ORDER.get(choice, [choice]):
+        sub_dir = os.path.join(work_dir, current)
+        os.makedirs(sub_dir, exist_ok=True)
+        file_path = download_video(url, sub_dir, current)
+        if os.path.getsize(file_path) <= MAX_FILE_SIZE:
+            return file_path, current
+        print(f"file too big for telegram at quality={current}, stepping down")
+    return file_path, current  # آخر محاولة (audio) - هيتفحص حجمها برضه بره
+
+
+async def send_action_loop(chat, stop_event: asyncio.Event, action=ChatAction.UPLOAD_VIDEO):
+    """يفضل يبعت 'جاري التحميل...' لحد ما الملف يجهز."""
     while not stop_event.is_set():
         try:
-            await chat.send_action(ChatAction.UPLOAD_VIDEO)
+            await chat.send_action(action)
         except Exception:
             pass
         try:
@@ -99,9 +160,10 @@ async def send_action_loop(chat, stop_event: asyncio.Event):
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً بيك! 👋\n\n"
-        "ابعتلي لينك أي فيديو من يوتيوب أو تيك توك أو انستجرام أو فيسبوك أو X "
-        "وأنا هحمّلهولك وأبعته هنا على طول.\n\n"
-        "ملحوظة: أقصى حجم للفيديو 50 ميجابايت (ده حد تيليجرام نفسه)."
+        "ابعتلي لينك أي فيديو من يوتيوب أو تيك توك أو انستجرام أو فيسبوك أو X، "
+        "وهديك اختيارات الجودة: أعلى جودة، أو متوسطة، أو خفيفة، أو صوت بس 🎵\n\n"
+        "ملحوظة: أقصى حجم 50 ميجابايت (ده حد تيليجرام نفسه)، ولو الفيديو أكبر "
+        "بنزّل لجودة أقل لوحدي عشان يوصلك."
     )
 
 
@@ -121,48 +183,113 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     url = urls[0]
 
+    # نتأكد إن اللينك شغال ونجيب اسمه قبل ما نظهر الأزرار
+    try:
+        title = await asyncio.wait_for(
+            asyncio.to_thread(get_video_title, url), timeout=120
+        )
+    except Exception:
+        await message.reply_text(
+            "مقدرتش أوصل للفيديو ده 😕\n"
+            "ممكن اللينك يكون غلط، أو الفيديو خاص/محمي، أو الموقع رافض التحميل دلوقتي. "
+            "اتأكد من اللينك وجرب تاني."
+        )
+        return
+
+    # نخزن اللينك عشان زرار الجودة يعرف هو أنهي فيديو
+    key = uuid.uuid4().hex[:8]
+    context.user_data.setdefault("pending", {})[key] = url
+    if len(context.user_data["pending"]) > 10:
+        # تنضيف بسيط: نسيب آخر 10 لينكات بس
+        for old_key in list(context.user_data["pending"].keys())[:-10]:
+            context.user_data["pending"].pop(old_key, None)
+
+    buttons = [
+        [InlineKeyboardButton(label, callback_data=f"q|{key}|{choice}")]
+        for choice, label in QUALITY_CHOICES
+    ]
+    short_title = title if len(title) <= 60 else title[:57] + "..."
+    await message.reply_text(
+        f"🎬 {short_title}\n\nاختار الجودة اللي تعجبك:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def handle_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    await query.answer()
+
+    try:
+        _, key, choice = query.data.split("|", 2)
+    except (ValueError, AttributeError):
+        await query.edit_message_text("حصلت مشكلة في الاختيار ده 😕 ابعت اللينك تاني.")
+        return
+
+    url = (context.user_data.get("pending") or {}).pop(key, None)
+    if not url:
+        await query.edit_message_text("اللينك ده خلص من الذاكرة 🙂 ابعته تاني واختار على طول.")
+        return
+
+    label = dict(QUALITY_CHOICES).get(choice, choice)
+    await query.edit_message_text(f"بيتحمّل دلوقتي ({label})... ⏳")
+
+    chat = query.message.chat
     stop_event = asyncio.Event()
-    action_task = asyncio.create_task(send_action_loop(message.chat, stop_event))
+    action = ChatAction.UPLOAD_VOICE if choice == "audio" else ChatAction.UPLOAD_VIDEO
+    action_task = asyncio.create_task(send_action_loop(chat, stop_event, action))
 
     work_dir = tempfile.mkdtemp(prefix="vidbot_")
     try:
         try:
-            file_path = await asyncio.wait_for(
-                asyncio.to_thread(download_video, url, work_dir),
+            file_path, used_choice = await asyncio.wait_for(
+                asyncio.to_thread(download_with_fallback, url, work_dir, choice),
                 timeout=DOWNLOAD_TIMEOUT,
             )
         except asyncio.TimeoutError:
-            await message.reply_text(
+            await chat.send_message(
                 "التحميل خد وقت طويل أوي واتلغى ⏱️ جرب فيديو أقصر أو لينك تاني."
             )
             return
         except Exception:
-            await message.reply_text(
+            await chat.send_message(
                 "مقدرتش أحمّل الفيديو ده 😕\n"
-                "ممكن اللينك يكون غلط، أو الفيديو خاص/محمي، أو الموقع رافض التحميل دلوقتي. "
-                "اتأكد من اللينك وجرب تاني."
+                "ممكن الفيديو يكون خاص/محمي، أو الموقع رافض التحميل دلوقتي. جرب لينك تاني."
             )
             return
 
         size = os.path.getsize(file_path)
         if size > MAX_FILE_SIZE:
-            await message.reply_text(
-                "الفيديو ده أكبر من 50 ميجابايت 📦\n"
+            await chat.send_message(
+                "حتى أخف نسخة من الفيديو ده أكبر من 50 ميجابايت 📦\n"
                 "تيليجرام مش بيسمح للبوتات تبعت ملفات أكبر من كده، للأسف مش هقدر أبعته."
             )
             return
 
         try:
             with open(file_path, "rb") as f:
-                await message.reply_video(
-                    video=f,
-                    supports_streaming=True,
-                    read_timeout=120,
-                    write_timeout=120,
-                )
+                if used_choice == "audio":
+                    await chat.send_audio(
+                        audio=f,
+                        read_timeout=180,
+                        write_timeout=180,
+                    )
+                else:
+                    await chat.send_video(
+                        video=f,
+                        supports_streaming=True,
+                        read_timeout=180,
+                        write_timeout=180,
+                    )
+            note = ""
+            if used_choice != choice:
+                used_label = dict(QUALITY_CHOICES).get(used_choice, used_choice)
+                note = f" (نزّلت لـ{used_label} عشان الحجم)"
+            await query.edit_message_text(f"اتفضل ✅{note}")
         except Exception:
-            await message.reply_text(
-                "الفيديو اتنزّل بس حصلت مشكلة وأنا ببعته 😕 جرب تاني بعد شوية."
+            await chat.send_message(
+                "الملف اتنزّل بس حصلت مشكلة وأنا ببعته 😕 جرب تاني بعد شوية."
             )
     finally:
         stop_event.set()
@@ -195,14 +322,14 @@ def main():
     if BOT_TOKEN == "PASTE_YOUR_BOT_TOKEN_HERE" or not BOT_TOKEN.strip():
         print("=" * 50)
         print("لازم تحط توكن البوت الأول!")
-        print("افتح ملف video_bot.py وحط التوكن في السطر اللي فوق")
-        print("BOT_TOKEN = \"التوكن هنا\"")
+        print("BOT_TOKEN في متغيرات البيئة")
         print("=" * 50)
         return
 
     start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(CallbackQueryHandler(handle_quality, pattern=r"^q\|"))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
 
     print("البوت شغال دلوقتي ✅ ... سيب النافذة مفتوحة عشان يفضل شغال")

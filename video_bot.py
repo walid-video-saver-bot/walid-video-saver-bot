@@ -80,9 +80,32 @@ BASE_YDL_OPTS = {
     "retries": 3,
 }
 
+# مساعد يوتيوب: PO-token عشان نعدّي فحص البوتات (بيتجهز في start.sh على الاستضافة)
+POT_SERVER_HOME = os.environ.get("POT_SERVER_HOME", os.path.expanduser("~/pot-server"))
+POT_SCRIPT = os.path.join(POT_SERVER_HOME, "build", "generate_once.js")
 
-def _opts_with_client(extra):
+
+def _is_youtube(url: str) -> bool:
+    return "youtube.com" in url or "youtu.be" in url
+
+
+def _is_twitter(url: str) -> bool:
+    return "twitter.com" in url or "x.com" in url
+
+
+def _pot_available() -> bool:
+    return os.path.isfile(POT_SCRIPT) and (shutil.which("deno") or shutil.which("node"))
+
+
+def _opts_with_client(extra, url: str = ""):
     """يرجع نسخ من خيارات yt-dlp مع إضافة خيارات معينة، وكل مرة client مختلف ليوتيوب."""
+    if url and _is_youtube(url) and _pot_available():
+        opts = dict(BASE_YDL_OPTS)
+        opts.update(extra)
+        opts["extractor_args"] = {
+            "youtubepot-bgutilscript": {"server_home": [POT_SERVER_HOME]},
+        }
+        yield "pot", opts
     for client in YOUTUBE_CLIENTS:
         opts = dict(BASE_YDL_OPTS)
         opts.update(extra)
@@ -94,14 +117,16 @@ def _opts_with_client(extra):
 def get_video_title(url: str) -> str:
     """يجيب اسم الفيديو (وبيتأكد إن اللينك شغال) من غير تحميل."""
     last_err = None
-    for client, opts in _opts_with_client({"skip_download": True}):
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            return (info or {}).get("title") or "فيديو"
-        except Exception as e:
-            last_err = e
-            print(f"info failed with player_client={client}: {e}")
+    rounds = 2 if _is_twitter(url) else 1
+    for _ in range(rounds):
+        for client, opts in _opts_with_client({"skip_download": True}, url):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                return (info or {}).get("title") or "فيديو"
+            except Exception as e:
+                last_err = e
+                print(f"info failed with player_client={client}: {e}")
     raise last_err
 
 
@@ -110,18 +135,23 @@ def download_video(url: str, work_dir: str, choice: str) -> str:
     outtmpl = os.path.join(work_dir, "video.%(ext)s")
     selector = FORMAT_SELECTORS.get(choice, FORMAT_SELECTORS["best"])
     last_err = None
-    for client, opts in _opts_with_client({
-        "format": selector,
-        "merge_output_format": "mp4",
-        "outtmpl": outtmpl,
-    }):
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
-            break
-        except Exception as e:
-            last_err = e
-            print(f"download failed with player_client={client}: {e}")
+    rounds = 2 if _is_twitter(url) else 1
+    for _ in range(rounds):
+        for client, opts in _opts_with_client({
+            "format": selector,
+            "merge_output_format": "mp4",
+            "outtmpl": outtmpl,
+        }, url):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+                break
+            except Exception as e:
+                last_err = e
+                print(f"download failed with player_client={client}: {e}")
+        else:
+            continue
+        break
     else:
         raise last_err
 
@@ -129,6 +159,22 @@ def download_video(url: str, work_dir: str, choice: str) -> str:
         if name.startswith("video."):
             return os.path.join(work_dir, name)
     raise RuntimeError("الملف اتنزّل بس مش لاقيه")
+
+
+def friendly_download_error(err) -> str:
+    """رسالة عربية واضحة على قد نوع المشكلة."""
+    s = str(err).lower()
+    if "no video could be found" in s or "protected" in s or "private" in s:
+        return ("الفيديو ده مش متاح 🔒\n"
+                "يمكن اتحذف، أو الحساب مقفول/برايفت، أو المنصة مانعة الوصول ليه.")
+    if "sign in to confirm" in s:
+        return ("يوتيوب رافض السيرفر دلوقتي 🤖\n"
+                "دي مشكلة من يوتيوب نفسه مع السيرفرات، بنشتغل عليها. جرب تاني بعد شوية.")
+    if "login" in s or "sign in" in s or "empty media response" in s or "rate-limit" in s:
+        return ("المنصة دي محتاجة تسجيل دخول من السيرفر وده مش متاح عندنا دلوقتي 😕\n"
+                "إنستجرام بالذات بيقفل التحميل من غير حساب مسجل.")
+    return ("مقدرتش أحمّل الفيديو ده 😕\n"
+            "ممكن الفيديو يكون خاص/محمي، أو الموقع رافض التحميل دلوقتي. جرب لينك تاني.")
 
 
 def download_with_fallback(url: str, work_dir: str, choice: str):
@@ -188,12 +234,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         title = await asyncio.wait_for(
             asyncio.to_thread(get_video_title, url), timeout=120
         )
-    except Exception:
-        await message.reply_text(
-            "مقدرتش أوصل للفيديو ده 😕\n"
-            "ممكن اللينك يكون غلط، أو الفيديو خاص/محمي، أو الموقع رافض التحميل دلوقتي. "
-            "اتأكد من اللينك وجرب تاني."
-        )
+    except Exception as e:
+        await message.reply_text(friendly_download_error(e))
         return
 
     # نخزن اللينك عشان زرار الجودة يعرف هو أنهي فيديو
@@ -252,11 +294,8 @@ async def handle_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "التحميل خد وقت طويل أوي واتلغى ⏱️ جرب فيديو أقصر أو لينك تاني."
             )
             return
-        except Exception:
-            await chat.send_message(
-                "مقدرتش أحمّل الفيديو ده 😕\n"
-                "ممكن الفيديو يكون خاص/محمي، أو الموقع رافض التحميل دلوقتي. جرب لينك تاني."
-            )
+        except Exception as e:
+            await chat.send_message(friendly_download_error(e))
             return
 
         size = os.path.getsize(file_path)

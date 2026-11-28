@@ -499,7 +499,7 @@ async def _safe_edit(message, text):
 # ============================================================
 #  مساعد الذكاء الاصطناعي للشات العادي (حد يومي عشان الكوتا المجانية)
 # ============================================================
-AI_CHAT_DAILY_CAP = 25
+AI_CHAT_DAILY_CAP = 15
 AI_QUOTA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_chat_quota.json")
 _ai_quota_cache = None
 

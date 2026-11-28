@@ -15,6 +15,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -27,6 +28,23 @@ import requests
 DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY", "")
 DG_URL = "https://api.deepgram.com/v1/listen"
 GT_URL = "https://translate.googleapis.com/translate_a/single"
+
+# ترجمة الذكاء الاصطناعي عبر OpenRouter (نماذج مجانية :free) - الأدق للمصطلحات.
+# لو فشلت كل النماذج بنرجع لترجمة جوجل المجانية تلقائيًا.
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OR_URL = "https://openrouter.ai/api/v1/chat/completions"
+OR_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "OPENROUTER_MODELS",
+        "google/gemma-4-26b-a4b-it:free,"
+        "nvidia/nemotron-3-ultra-550b-a55b:free,"
+        "google/gemma-4-31b-it:free,"
+        "baidu/ernie-5.5-flash-preview:free",
+    ).split(",")
+    if m.strip()
+]
+LLM_BATCH_SIZE = 25
 
 # ffmpeg ثابت (فيه libass + harfbuzz + fribidi) لو الاستضافة مفيهاش ffmpeg
 FFMPEG_STATIC_URL = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
@@ -104,10 +122,13 @@ def ensure_tools():
 
 
 def extract_audio(ffmpeg, video_path, audio_path):
-    """يطلّع الصوت مضغوط mp3 مونو 16kHz - صغير وسريع في الرفع."""
+    """يطلّع الصوت مضغوط mp3 مونو 16kHz مع تنقية من الضوضاء وتظبيط المستوى -
+    عشان التفريغ يطلع أدق حتى لو صوت الفيديو وحش."""
+    cleanup = "highpass=f=70,lowpass=f=11000,afftdn=nf=-25:nt=w,dynaudnorm=f=150:g=15"
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-i", video_path, "-vn", "-ac", "1", "-ar", "16000",
+        "-af", cleanup,
         "-codec:a", "libmp3lame", "-q:a", "5", audio_path,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -152,6 +173,64 @@ def transcribe(audio_path):
     return out
 
 
+LLM_SYSTEM_PROMPT = (
+    "You are a professional subtitle translator from English to Arabic. "
+    "Translate each numbered line into clear Modern Standard Arabic (فصحى مبسطة) "
+    "suitable for subtitles: natural, accurate, and concise. "
+    "Keep technical and scientific terms precise (geology, engineering, medicine...); "
+    "use the correct Arabic term and transliterate only when there is no common Arabic equivalent. "
+    "Reply with ONLY the numbered Arabic lines, keeping the exact same numbering."
+)
+
+
+def _parse_numbered(reply, expected_count):
+    """يقرأ رد النموذج المرقّم ويرجّع dict: رقم السطر -> الترجمة."""
+    out = {}
+    for line in reply.splitlines():
+        m = re.match(r"^\s*(\d+)\s*[.\)\:-]\s*(.+?)\s*$", line)
+        if m:
+            idx = int(m.group(1))
+            if 1 <= idx <= expected_count:
+                out[idx] = m.group(2)
+    return out
+
+
+def _llm_translate_batch(texts):
+    """يترجم دفعة جُمل بنموذج مجاني من OpenRouter. يرجّع list ترجمات أو None."""
+    if not OPENROUTER_API_KEY.strip():
+        return None
+    numbered = "\n".join(f"{i}. {t}" for i, t in enumerate(texts, 1))
+    for model in OR_MODELS:
+        try:
+            resp = requests.post(
+                OR_URL,
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY.strip()}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": LLM_SYSTEM_PROMPT},
+                        {"role": "user", "content": numbered},
+                    ],
+                },
+                timeout=120,
+            )
+            if resp.status_code != 200:
+                print(f"subtitle: llm {model} HTTP {resp.status_code}: {resp.text[:200]}")
+                continue
+            data = resp.json()
+            reply = data["choices"][0]["message"]["content"]
+            parsed = _parse_numbered(reply, len(texts))
+            if len(parsed) >= max(1, int(len(texts) * 0.8)):
+                return [parsed.get(i) for i in range(1, len(texts) + 1)]
+            print(f"subtitle: llm {model} parsed {len(parsed)}/{len(texts)} lines")
+        except Exception as e:
+            print(f"subtitle: llm {model} failed: {e}")
+    return None
+
+
 def _translate_one(text):
     """يترجم جملة إنجليزي لعربي بالـ endpoint المجاني بتاع جوجل."""
     resp = requests.get(
@@ -167,9 +246,28 @@ def _translate_one(text):
 
 
 def translate_utterances(utterances):
-    """يضيف مفتاح 'ar' لكل جملة. لو الترجمة وقعت تمامًا يوقف برسالة واضحة."""
+    """يضيف مفتاح 'ar' لكل جملة: ذكاء اصطناعي أولًا، وجوجل كاحتياطي.
+    لو الاتنين وقعوا تمامًا يوقف برسالة واضحة."""
+    used_llm = False
+    for start in range(0, len(utterances), LLM_BATCH_SIZE):
+        batch = utterances[start:start + LLM_BATCH_SIZE]
+        translated = _llm_translate_batch([u["text"] for u in batch])
+        if translated is not None:
+            used_llm = True
+            for u, ar in zip(batch, translated):
+                if ar:
+                    u["ar"] = ar
+                else:
+                    u["ar"] = None  # سطر ناقص من رد النموذج - يتكمل بجوجل تحت
+        else:
+            for u in batch:
+                u["ar"] = None
+
+    # أي سطر من غير ترجمة ذكية يتكمل بجوجل
     failures = 0
     for u in utterances:
+        if u.get("ar"):
+            continue
         try:
             u["ar"] = _translate_one(u["text"])
             failures = 0
@@ -179,6 +277,10 @@ def translate_utterances(utterances):
             if failures >= 4:
                 raise SubtitleError("خدمة الترجمة مش راضية دلوقتي 😕 جرب تاني بعد شوية.")
             u["ar"] = u["text"]  # سطر أو اتنين بالإنجليزي أحسن من لاشيء
+    if used_llm:
+        print("subtitle: translation via AI (OpenRouter)")
+    else:
+        print("subtitle: translation via Google fallback")
     return utterances
 
 

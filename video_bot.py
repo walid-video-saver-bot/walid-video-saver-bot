@@ -217,35 +217,118 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ============================================================
+#  تنبيه الخصوصية لأول استخدام لميزة الترجمة
+# ============================================================
+PRIVACY_NOTICE = (
+    "قبل أول ترجمة، ثانية واحدة 🙏\n"
+    "عشان أحط ترجمة عربي على الفيديو:\n"
+    "• الصوت بيتبعت لخدمة Deepgram عشان تسمع الكلام وتفرّغه نص.\n"
+    "• النص بيتبعت لخدمة ترجمة بالذكاء الاصطناعي (ولو مش متاحة، جوجل ترجمة).\n"
+    "فخلي الفيديوهات عادية: متبعتش حاجة خاصة أو فيها معلومات حساسة.\n\n"
+    "دوس ✅ تحت وهيبدأ ترجمة الفيديو اللي بعته على طول."
+)
+
+PRIVACY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privacy_seen.json")
+_privacy_cache = None
+
+
+def _privacy_load():
+    global _privacy_cache
+    if _privacy_cache is None:
+        try:
+            import json
+            with open(PRIVACY_FILE, encoding="utf-8") as f:
+                _privacy_cache = set(json.load(f).get("chat_ids", []))
+        except Exception:
+            _privacy_cache = set()
+    return _privacy_cache
+
+
+def _privacy_seen(chat_id) -> bool:
+    return chat_id in _privacy_load()
+
+
+def _privacy_mark(chat_id):
+    seen = _privacy_load()
+    seen.add(chat_id)
+    try:
+        import json
+        with open(PRIVACY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"chat_ids": sorted(seen)}, f)
+    except Exception as e:
+        print(f"privacy file save failed: {e}")
+
+
 async def handle_video_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """اليوزر بعت ملف فيديو: نحط عليه ترجمة عربي ونرجعه."""
+    """اليوزر بعت ملف فيديو. أول مرة: تنبيه خصوصية + زرار موافقة قبل أي معالجة."""
     message = update.message
     if message is None:
         return
+    media = message.video or message.document
+    file_id = getattr(media, "file_id", None)
+    size = getattr(media, "file_size", 0) or 0
+    if not file_id:
+        return
+
+    if not _privacy_seen(message.chat_id):
+        context.user_data["sub_pending_file"] = (file_id, size)
+        buttons = [[InlineKeyboardButton("✅ موافق، ابدأ الترجمة", callback_data="sub|ok")]]
+        await message.reply_text(PRIVACY_NOTICE, reply_markup=InlineKeyboardMarkup(buttons))
+        return
+
+    await _process_subtitle(message.chat, None, file_id, size, context)
+
+
+async def handle_sub_consent(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """اليوزر وافق على تنبيه الخصوصية: نعلّم إنه شافه ونكمل معالجة الفيديو."""
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    await query.answer()
+    chat_id = query.message.chat_id
+    _privacy_mark(chat_id)
+    data = context.user_data.pop("sub_pending_file", None)
+    if not data:
+        await query.edit_message_text("ابعت الفيديو تاني 🙂 وهتلاقي نفس الزرار.")
+        return
+    file_id, size = data
+    status = await query.edit_message_text("تمام ✅ وصلني الفيديو، ببدأ الشغل عليه...")
+    await _process_subtitle(query.message.chat, status, file_id, size, context)
+
+
+async def _process_subtitle(chat, status, file_id, size, context):
+    """الترجمة نفسها: تنزيل الفيديو، التفريغ، الترجمة، الحرق، الإرسال."""
     import subtitle_pipeline
 
     if not subtitle_pipeline.DEEPGRAM_API_KEY.strip():
-        await message.reply_text("ميزة الترجمة لسه بتتجهز 🙏 جرب بعدين.")
+        text = "ميزة الترجمة لسه بتتجهز 🙏 جرب بعدين."
+        if status:
+            await _safe_edit(status, text)
+        else:
+            await chat.send_message(text)
         return
 
-    media = message.video or message.document
-    size = getattr(media, "file_size", 0) or 0
-    if size > subtitle_pipeline.MAX_INPUT_SIZE:
-        await message.reply_text(
+    if size and size > subtitle_pipeline.MAX_INPUT_SIZE:
+        text = (
             "الفيديو ده أكبر من 20 ميجابايت 📦\n"
             "تيليجرام مش بيسمح للبوتات تنزّل ملفات أكبر من كده. "
             "لو تقدر تبعت نسخة أصغر أو فيديو أقصر هقدر أترجمهولك."
         )
+        if status:
+            await _safe_edit(status, text)
+        else:
+            await chat.send_message(text)
         return
 
-    status = await message.reply_text("وصلني الفيديو ✅ ببدأ الشغل عليه...")
-    chat = message.chat
+    if status is None:
+        status = await chat.send_message("وصلني الفيديو ✅ ببدأ الشغل عليه...")
     stop_event = asyncio.Event()
     action_task = asyncio.create_task(send_action_loop(chat, stop_event))
 
     work_dir = tempfile.mkdtemp(prefix="subbot_")
     try:
-        tg_file = await media.get_file()
+        tg_file = await context.bot.get_file(file_id)
         input_path = os.path.join(work_dir, "input_video.mp4")
         await tg_file.download_to_drive(input_path)
 
@@ -530,6 +613,7 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CallbackQueryHandler(handle_quality, pattern=r"^q\|"))
+    app.add_handler(CallbackQueryHandler(handle_sub_consent, pattern=r"^sub\|"))
     app.add_handler(MessageHandler(
         (filters.VIDEO | filters.Document.VIDEO) & ~filters.COMMAND, handle_video_file
     ))

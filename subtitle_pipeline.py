@@ -231,6 +231,44 @@ def _llm_translate_batch(texts):
     return None
 
 
+CHAT_SYSTEM_PROMPT = (
+    "أنت مساعد ودود بترد بالعربي المصري في بوت تليجرام. "
+    "ردودك قصيرة وطبيعية ومن غير أي رموز تنسيق (ممنوع النجوم والماركداون) لأنك في شات عادي. "
+    "البوت بيحمّل فيديوهات من لينكات يوتيوب وتيك توك وفيسبوك وتويتر، "
+    "وبيترجم الفيديوهات الإنجليزي للعربي على الفيديو، وبيحوّل الصور لاستيكرز. "
+    "رد على قد السؤال ومتطوّلش."
+)
+
+
+def ai_chat_reply(history):
+    """يرد على رسالة شات بنموذج مجاني من OpenRouter. history = [{role, content}]. يرجّع نص أو None."""
+    if not OPENROUTER_API_KEY.strip():
+        return None
+    for model in OR_MODELS:
+        try:
+            resp = requests.post(
+                OR_URL,
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY.strip()}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": [{"role": "system", "content": CHAT_SYSTEM_PROMPT}] + list(history),
+                },
+                timeout=60,
+            )
+            if resp.status_code != 200:
+                print(f"chat: llm {model} HTTP {resp.status_code}: {resp.text[:200]}")
+                continue
+            reply = resp.json()["choices"][0]["message"]["content"].strip()
+            if reply:
+                return reply
+        except Exception as e:
+            print(f"chat: llm {model} failed: {e}")
+    return None
+
+
 def _translate_one(text):
     """يترجم جملة إنجليزي لعربي بالـ endpoint المجاني بتاع جوجل."""
     resp = requests.get(

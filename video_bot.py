@@ -4,6 +4,7 @@
 بوت تيليجرام لتحميل الفيديوهات
 ابعتله لينك فيديو من يوتيوب أو تيك توك أو انستجرام أو فيسبوك أو X (تويتر)
 وهو يديك اختيارات الجودة ويحمّل اللي تختاره ويبعتهولك في الشات.
+وكمان: ابعته ملف فيديو إنجليزي من غير ترجمة وهو يرجعهولك بترجمة عربي على الفيديو.
 """
 
 import asyncio
@@ -208,11 +209,116 @@ async def send_action_loop(chat, stop_event: asyncio.Event, action=ChatAction.UP
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً بيك! 👋\n\n"
-        "ابعتلي لينك أي فيديو من يوتيوب أو تيك توك أو انستجرام أو فيسبوك أو X، "
+        "ابعتلي لينك أي فيديو من يوتيوب أو تيك توك أو فيسبوك أو X، "
         "وهديك اختيارات الجودة: أعلى جودة، أو متوسطة، أو خفيفة، أو صوت بس 🎵\n\n"
-        "ملحوظة: أقصى حجم 50 ميجابايت (ده حد تيليجرام نفسه)، ولو الفيديو أكبر "
-        "بنزّل لجودة أقل لوحدي عشان يوصلك."
+        "ولو عندك فيديو إنجليزي من غير ترجمة: ابعتهولي كملف وأنا أرجعهولك "
+        "بترجمة عربي محروقة على الفيديو 🇪🇬 (لحد 20 ميجابايت، ده حد تيليجرام).\n\n"
+        "ملحوظة: أقصى حجم للإرسال 50 ميجابايت، ولو الفيديو أكبر بنزّل لجودة أقل لوحدي."
     )
+
+
+async def handle_video_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """اليوزر بعت ملف فيديو: نحط عليه ترجمة عربي ونرجعه."""
+    message = update.message
+    if message is None:
+        return
+    import subtitle_pipeline
+
+    if not subtitle_pipeline.DEEPGRAM_API_KEY.strip():
+        await message.reply_text("ميزة الترجمة لسه بتتجهز 🙏 جرب بعدين.")
+        return
+
+    media = message.video or message.document
+    size = getattr(media, "file_size", 0) or 0
+    if size > subtitle_pipeline.MAX_INPUT_SIZE:
+        await message.reply_text(
+            "الفيديو ده أكبر من 20 ميجابايت 📦\n"
+            "تيليجرام مش بيسمح للبوتات تنزّل ملفات أكبر من كده. "
+            "لو تقدر تبعت نسخة أصغر أو فيديو أقصر هقدر أترجمهولك."
+        )
+        return
+
+    status = await message.reply_text("وصلني الفيديو ✅ ببدأ الشغل عليه...")
+    chat = message.chat
+    stop_event = asyncio.Event()
+    action_task = asyncio.create_task(send_action_loop(chat, stop_event))
+
+    work_dir = tempfile.mkdtemp(prefix="subbot_")
+    try:
+        tg_file = await media.get_file()
+        input_path = os.path.join(work_dir, "input_video.mp4")
+        await tg_file.download_to_drive(input_path)
+
+        stage_texts = {
+            "extract": "بطلّع الصوت من الفيديو... 🎬",
+            "transcribe": "بسمع الكلام وبفرّغه إنجليزي... 🎧",
+            "translate": "بترجم للعربي... 🌍",
+            "burn": "بحط الترجمة على الفيديو (دي بتاخد وقت)... 🔥",
+        }
+
+        loop = asyncio.get_running_loop()
+
+        def on_stage(stage):
+            text = stage_texts.get(stage)
+            if text:
+                asyncio.run_coroutine_threadsafe(_safe_edit(status, text), loop)
+
+        try:
+            out_path, srt_path = await asyncio.wait_for(
+                asyncio.to_thread(
+                    subtitle_pipeline.subtitle_video, input_path, work_dir, on_stage
+                ),
+                timeout=1800,
+            )
+        except asyncio.TimeoutError:
+            await status.edit_text("الفيديو ده طويل أوي وخد وقت أكتر من اللازم ⏱️ جرب فيديو أقصر.")
+            return
+        except subtitle_pipeline.SubtitleError as e:
+            await status.edit_text(e.user_message)
+            return
+        except Exception as e:
+            print(f"subtitle pipeline crashed: {e}")
+            await status.edit_text("حصلت مشكلة غير متوقعة وأنا بترجم 😕 جرب تاني بعد شوية.")
+            return
+
+        if os.path.getsize(out_path) > MAX_FILE_SIZE:
+            await status.edit_text(
+                "الفيديو بعد الترجمة طلع أكبر من 50 ميجابايت ومش هقدر أبعته 📦 "
+                "جرب فيديو أقصر."
+            )
+            return
+
+        try:
+            with open(out_path, "rb") as f:
+                await chat.send_video(
+                    video=f,
+                    supports_streaming=True,
+                    caption="اتفضل الفيديو بترجمة عربي ✅",
+                    read_timeout=300,
+                    write_timeout=300,
+                )
+            with open(srt_path, "rb") as f:
+                await chat.send_document(
+                    document=f,
+                    filename="arabic.srt",
+                    caption="وده ملف الترجمة لوحده لو حبيت تستخدمه 📄",
+                    read_timeout=120,
+                    write_timeout=120,
+                )
+            await status.edit_text("خلصت ✅ الفيديو بترجمة عربي وصلك فوق.")
+        except Exception:
+            await status.edit_text("الترجمة خلصت بس حصلت مشكلة وأنا ببعت الفيديو 😕 جرب تاني.")
+    finally:
+        stop_event.set()
+        action_task.cancel()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def _safe_edit(message, text):
+    try:
+        await message.edit_text(text)
+    except Exception:
+        pass
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -404,6 +510,11 @@ def _start_side_services():
     except Exception as e:
         print(f"jobs bot failed to start: {e}")
     threading.Thread(target=_ensure_pot_helper, daemon=True).start()
+    try:
+        import subtitle_pipeline
+        threading.Thread(target=subtitle_pipeline.ensure_tools, daemon=True).start()
+    except Exception as e:
+        print(f"subtitle tools setup failed to start: {e}")
 
 
 def main():
@@ -419,6 +530,9 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CallbackQueryHandler(handle_quality, pattern=r"^q\|"))
+    app.add_handler(MessageHandler(
+        (filters.VIDEO | filters.Document.VIDEO) & ~filters.COMMAND, handle_video_file
+    ))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
 
     print("البوت شغال دلوقتي ✅ ... سيب النافذة مفتوحة عشان يفضل شغال")

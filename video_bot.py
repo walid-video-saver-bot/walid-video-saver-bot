@@ -4,7 +4,7 @@
 بوت تيليجرام لتحميل الفيديوهات
 ابعتله لينك فيديو من يوتيوب أو تيك توك أو انستجرام أو فيسبوك أو X (تويتر)
 وهو يديك اختيارات الجودة ويحمّل اللي تختاره ويبعتهولك في الشات.
-وكمان: ابعته ملف فيديو إنجليزي من غير ترجمة وهو يرجعهولك بترجمة عربي على الفيديو.
+
 """
 
 import asyncio
@@ -18,9 +18,8 @@ import time
 import uuid
 
 import yt_dlp
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputSticker, Update
-from telegram.constants import ChatAction, StickerFormat
-from telegram.error import BadRequest
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -213,351 +212,8 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "أهلاً بيك! 👋\n\n"
         "ابعتلي لينك أي فيديو من يوتيوب أو تيك توك أو فيسبوك أو X، "
         "وهديك اختيارات الجودة: أعلى جودة، أو متوسطة، أو خفيفة، أو صوت بس 🎵\n\n"
-        "ولو عندك فيديو إنجليزي من غير ترجمة: ابعتهولي كملف وأنا أرجعهولك "
-        "بترجمة عربي محروقة على الفيديو 🇪🇬 (لحد 20 ميجابايت، ده حد تيليجرام).\n\n"
-        "وكمان: ابعتلي أي صورة وأحوّلهالك لاستيكر وأضيفه للباكدج بتاعتك 🎨\n\n"
-        "ولو كتبلي أي كلام، مساعد الذكاء الاصطناعي هيرد عليك 🤖\n\n"
         "ملحوظة: أقصى حجم للإرسال 50 ميجابايت، ولو الفيديو أكبر بنزّل لجودة أقل لوحدي."
     )
-
-
-# ============================================================
-#  تنبيه الخصوصية لأول استخدام لميزة الترجمة
-# ============================================================
-PRIVACY_NOTICE = (
-    "قبل أول ترجمة، ثانية واحدة 🙏\n"
-    "عشان أحط ترجمة عربي على الفيديو:\n"
-    "• الصوت بيتبعت لخدمة Deepgram عشان تسمع الكلام وتفرّغه نص.\n"
-    "• النص بيتبعت لخدمة ترجمة بالذكاء الاصطناعي (ولو مش متاحة، جوجل ترجمة).\n"
-    "فخلي الفيديوهات عادية: متبعتش حاجة خاصة أو فيها معلومات حساسة.\n\n"
-    "دوس ✅ تحت وهيبدأ ترجمة الفيديو اللي بعته على طول."
-)
-
-PRIVACY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "privacy_seen.json")
-_privacy_cache = None
-
-
-def _privacy_load():
-    global _privacy_cache
-    if _privacy_cache is None:
-        try:
-            import json
-            with open(PRIVACY_FILE, encoding="utf-8") as f:
-                _privacy_cache = set(json.load(f).get("chat_ids", []))
-        except Exception:
-            _privacy_cache = set()
-    return _privacy_cache
-
-
-def _privacy_seen(chat_id) -> bool:
-    return chat_id in _privacy_load()
-
-
-def _privacy_mark(chat_id):
-    seen = _privacy_load()
-    seen.add(chat_id)
-    try:
-        import json
-        with open(PRIVACY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"chat_ids": sorted(seen)}, f)
-    except Exception as e:
-        print(f"privacy file save failed: {e}")
-
-
-# ============================================================
-#  تحويل الصور لاستيكرز (512x512 WebP + باكدج خاصة بكل يوزر)
-# ============================================================
-STICKER_EMOJIS = ["🔥", "😂", "❤️"]
-
-
-async def _ensure_sticker_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, webp_path: str) -> str:
-    """نضيف الاستيكر لباكدج اليوزر، وننشئها أول مرة. بترجع لينك الباكدج أو ''."""
-    user = update.effective_user
-    bot_user = await context.bot.get_me()
-    name = f"pack_{user.id}_by_{bot_user.username}"
-    with open(webp_path, "rb") as f:
-        data = f.read()
-    link = f"t.me/addstickers/{name}"
-    try:
-        await context.bot.add_sticker_to_set(
-            user_id=user.id, name=name,
-            sticker=InputSticker(data, STICKER_EMOJIS, format=StickerFormat.STATIC),
-        )
-        return link
-    except BadRequest as e:
-        msg = str(e).lower()
-        if "too much" in msg or "full" in msg:
-            await update.message.reply_text(
-                "الباكدج بتاعتك مليانة (120 استيكر) 🙂 امسح شوية منها وابعت تاني."
-            )
-            return ""
-        if "invalid" not in msg:
-            raise
-    # الباكدج لسه مش موجودة: ننشئها بأول استيكر
-    title = (("استيكرز " + (user.first_name or "")).strip() or "استيكرز")[:60]
-    await context.bot.create_new_sticker_set(
-        user_id=user.id, name=name, title=title,
-        stickers=[InputSticker(data, STICKER_EMOJIS, format=StickerFormat.STATIC)],
-        sticker_type="regular",
-    )
-    return link
-
-
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """صورة (مضغوطة أو كملف) -> استيكر WebP + إضافة للباكدج."""
-    message = update.message
-    if message is None:
-        return
-    media = None
-    if message.photo:
-        media = message.photo[-1]
-    elif message.document and (message.document.mime_type or "").startswith("image/"):
-        media = message.document
-    if media is None:
-        return
-    size = getattr(media, "file_size", 0) or 0
-    if size and size > 20 * 1024 * 1024:
-        await message.reply_text("الصورة أكبر من 20 ميجابايت 📦 تيليجرام مش بيسمحلي أنزّلها. ابعت صورة أصغر.")
-        return
-    status = await message.reply_text("⏳ ثانية، بحوّل الصورة لاستيكر...")
-    src = webp = None
-    try:
-        tg_file = await media.get_file()
-        src = os.path.join(tempfile.gettempdir(), f"st_{uuid.uuid4().hex}.img")
-        webp = src + ".webp"
-        await tg_file.download_to_drive(custom_path=src)
-        from sticker_maker import make_sticker
-        await asyncio.to_thread(make_sticker, src, webp)
-        with open(webp, "rb") as f:
-            await message.reply_sticker(f)
-        try:
-            link = await _ensure_sticker_pack(update, context, webp)
-            if link:
-                await _safe_edit(status, f"تم ✅ الاستيكر فوق، وضفته كمان للباكدج بتاعتك: {link}")
-        except Exception as e:
-            print(f"sticker pack add failed: {e}")
-            await _safe_edit(status, "تم ✅ الاستيكر فوق. (معرفتش أضيفه للباكدج المرة دي)")
-    except Exception as e:
-        print(f"sticker convert failed: {e}")
-        try:
-            await _safe_edit(status, "حصلت مشكلة وأنا بحوّل الصورة دي 😕 جرب صورة تانية.")
-        except Exception:
-            pass
-    finally:
-        for p in (src, webp):
-            try:
-                if p and os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
-
-
-async def handle_video_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """اليوزر بعت ملف فيديو. أول مرة: تنبيه خصوصية + زرار موافقة قبل أي معالجة."""
-    message = update.message
-    if message is None:
-        return
-    media = message.video or message.document
-    file_id = getattr(media, "file_id", None)
-    size = getattr(media, "file_size", 0) or 0
-    if not file_id:
-        return
-
-    if not _privacy_seen(message.chat_id):
-        context.user_data["sub_pending_file"] = (file_id, size)
-        buttons = [[InlineKeyboardButton("✅ موافق، ابدأ الترجمة", callback_data="sub|ok")]]
-        await message.reply_text(PRIVACY_NOTICE, reply_markup=InlineKeyboardMarkup(buttons))
-        return
-
-    await _process_subtitle(message.chat, None, file_id, size, context)
-
-
-async def handle_sub_consent(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """اليوزر وافق على تنبيه الخصوصية: نعلّم إنه شافه ونكمل معالجة الفيديو."""
-    query = update.callback_query
-    if query is None or query.message is None:
-        return
-    await query.answer()
-    chat_id = query.message.chat_id
-    _privacy_mark(chat_id)
-    data = context.user_data.pop("sub_pending_file", None)
-    if not data:
-        await query.edit_message_text("ابعت الفيديو تاني 🙂 وهتلاقي نفس الزرار.")
-        return
-    file_id, size = data
-    status = await query.edit_message_text("تمام ✅ وصلني الفيديو، ببدأ الشغل عليه...")
-    await _process_subtitle(query.message.chat, status, file_id, size, context)
-
-
-async def _process_subtitle(chat, status, file_id, size, context):
-    """الترجمة نفسها: تنزيل الفيديو، التفريغ، الترجمة، الحرق، الإرسال."""
-    import subtitle_pipeline
-
-    if not subtitle_pipeline.DEEPGRAM_API_KEY.strip():
-        text = "ميزة الترجمة لسه بتتجهز 🙏 جرب بعدين."
-        if status:
-            await _safe_edit(status, text)
-        else:
-            await chat.send_message(text)
-        return
-
-    if size and size > subtitle_pipeline.MAX_INPUT_SIZE:
-        text = (
-            "الفيديو ده أكبر من 20 ميجابايت 📦\n"
-            "تيليجرام مش بيسمح للبوتات تنزّل ملفات أكبر من كده. "
-            "لو تقدر تبعت نسخة أصغر أو فيديو أقصر هقدر أترجمهولك."
-        )
-        if status:
-            await _safe_edit(status, text)
-        else:
-            await chat.send_message(text)
-        return
-
-    if status is None:
-        status = await chat.send_message("وصلني الفيديو ✅ ببدأ الشغل عليه...")
-    stop_event = asyncio.Event()
-    action_task = asyncio.create_task(send_action_loop(chat, stop_event))
-
-    work_dir = tempfile.mkdtemp(prefix="subbot_")
-    try:
-        tg_file = await context.bot.get_file(file_id)
-        input_path = os.path.join(work_dir, "input_video.mp4")
-        await tg_file.download_to_drive(input_path)
-
-        stage_texts = {
-            "extract": "بطلّع الصوت وبنقّيه من الضوضاء... 🎬",
-            "transcribe": "بسمع الكلام وبفرّغه إنجليزي... 🎧",
-            "translate": "بترجم بالعربي بالذكاء الاصطناعي... 🤖",
-            "burn": "بحط الترجمة على الفيديو (دي بتاخد وقت)... 🔥",
-        }
-
-        loop = asyncio.get_running_loop()
-
-        def on_stage(stage):
-            text = stage_texts.get(stage)
-            if text:
-                asyncio.run_coroutine_threadsafe(_safe_edit(status, text), loop)
-
-        try:
-            out_path, srt_path = await asyncio.wait_for(
-                asyncio.to_thread(
-                    subtitle_pipeline.subtitle_video, input_path, work_dir, on_stage
-                ),
-                timeout=1800,
-            )
-        except asyncio.TimeoutError:
-            await status.edit_text("الفيديو ده طويل أوي وخد وقت أكتر من اللازم ⏱️ جرب فيديو أقصر.")
-            return
-        except subtitle_pipeline.SubtitleError as e:
-            await status.edit_text(e.user_message)
-            return
-        except Exception as e:
-            print(f"subtitle pipeline crashed: {e}")
-            await status.edit_text("حصلت مشكلة غير متوقعة وأنا بترجم 😕 جرب تاني بعد شوية.")
-            return
-
-        if os.path.getsize(out_path) > MAX_FILE_SIZE:
-            await status.edit_text(
-                "الفيديو بعد الترجمة طلع أكبر من 50 ميجابايت ومش هقدر أبعته 📦 "
-                "جرب فيديو أقصر."
-            )
-            return
-
-        try:
-            with open(out_path, "rb") as f:
-                await chat.send_video(
-                    video=f,
-                    supports_streaming=True,
-                    caption="اتفضل الفيديو بترجمة عربي ✅",
-                    read_timeout=300,
-                    write_timeout=300,
-                )
-            with open(srt_path, "rb") as f:
-                await chat.send_document(
-                    document=f,
-                    filename="arabic.srt",
-                    caption="وده ملف الترجمة لوحده لو حبيت تستخدمه 📄",
-                    read_timeout=120,
-                    write_timeout=120,
-                )
-            await status.edit_text("خلصت ✅ الفيديو بترجمة عربي وصلك فوق.")
-        except Exception:
-            await status.edit_text("الترجمة خلصت بس حصلت مشكلة وأنا ببعت الفيديو 😕 جرب تاني.")
-    finally:
-        stop_event.set()
-        action_task.cancel()
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-
-async def _safe_edit(message, text):
-    try:
-        await message.edit_text(text)
-    except Exception:
-        pass
-
-
-# ============================================================
-#  مساعد الذكاء الاصطناعي للشات العادي (حد يومي عشان الكوتا المجانية)
-# ============================================================
-AI_CHAT_DAILY_CAP = 15
-AI_QUOTA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_chat_quota.json")
-_ai_quota_cache = None
-
-
-def _ai_quota_load():
-    global _ai_quota_cache
-    today = time.strftime("%Y-%m-%d")
-    if _ai_quota_cache is None or _ai_quota_cache.get("date") != today:
-        try:
-            import json
-            with open(AI_QUOTA_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            _ai_quota_cache = data if data.get("date") == today else {"date": today, "count": 0}
-        except Exception:
-            _ai_quota_cache = {"date": today, "count": 0}
-    return _ai_quota_cache
-
-
-def _ai_quota_ok() -> bool:
-    return _ai_quota_load()["count"] < AI_CHAT_DAILY_CAP
-
-
-def _ai_quota_bump():
-    q = _ai_quota_load()
-    q["count"] += 1
-    try:
-        import json
-        with open(AI_QUOTA_FILE, "w", encoding="utf-8") as f:
-            json.dump(q, f)
-    except Exception as e:
-        print(f"ai quota save failed: {e}")
-
-
-async def handle_ai_chat(message, context, text):
-    """رسالة نصية من غير لينك: المساعد يرد بالمصري، بحد يومي عشان الترجمة تاخد أولوية الكوتا."""
-    import subtitle_pipeline
-    if not subtitle_pipeline.OPENROUTER_API_KEY.strip():
-        await message.reply_text(
-            "المساعد لسه بيتجهّز 🙂 دلوقتي ابعتلي لينك فيديو أحمّلهولك، أو فيديو إنجليزي أترجمهولك، أو صورة أعملهالك استيكر."
-        )
-        return
-    if not _ai_quota_ok():
-        await message.reply_text(
-            "المساعد وصل للحد المجاني النهارده 🙂 هيرجع يرد عليك بكرة. "
-            "التحميل والترجمة والاستيكرز شغالين عادي."
-        )
-        return
-    history = context.user_data.setdefault("ai_history", [])
-    history.append({"role": "user", "content": text[:2000]})
-    reply = await asyncio.to_thread(subtitle_pipeline.ai_chat_reply, history[-9:])
-    if reply is None:
-        await message.reply_text("المساعد مش راد عليا دلوقتي 😕 جرب بعد شوية.")
-        return
-    _ai_quota_bump()
-    history.append({"role": "assistant", "content": reply[:2000]})
-    del context.user_data["ai_history"][:-8]
-    await message.reply_text(reply[:4000])
-
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
@@ -567,12 +223,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     urls = URL_RE.findall(text)
     if not urls:
-        if text.strip():
-            await handle_ai_chat(message, context, text)
-        else:
-            await message.reply_text(
-                "ابعتلي لينك فيديو أحمّلهولك، أو فيديو إنجليزي أترجمهولك، أو صورة أعملهالك استيكر 🙂"
-            )
+        await message.reply_text(
+            "ده مش لينك 🙂\n"
+            "ابعتلي لينك فيديو (بيبدأ بـ http أو https) وأنا هحمّلهولك."
+        )
         return
 
     url = urls[0]
@@ -741,20 +395,8 @@ def _ensure_pot_helper():
 
 
 def _start_side_services():
-    """يشغّل بوت الوظايف في ثريد لوحده + يجهّز مساعد يوتيوب، من غير ما يوقّف بوت الفيديو."""
-    try:
-        import jobs_bot
-        if os.environ.get("JOBS_BOT_TOKEN", "").strip():
-            threading.Thread(target=jobs_bot.run_jobs_bot, daemon=True).start()
-            print("jobs bot thread started")
-    except Exception as e:
-        print(f"jobs bot failed to start: {e}")
+    """يجهّز مساعد يوتيوب في ثريد، من غير ما يوقّف بوت الفيديو. (البوتات التانية بيشغّلها main.py)"""
     threading.Thread(target=_ensure_pot_helper, daemon=True).start()
-    try:
-        import subtitle_pipeline
-        threading.Thread(target=subtitle_pipeline.ensure_tools, daemon=True).start()
-    except Exception as e:
-        print(f"subtitle tools setup failed to start: {e}")
 
 
 def main():
@@ -770,13 +412,6 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", handle_start))
     app.add_handler(CallbackQueryHandler(handle_quality, pattern=r"^q\|"))
-    app.add_handler(CallbackQueryHandler(handle_sub_consent, pattern=r"^sub\|"))
-    app.add_handler(MessageHandler(
-        (filters.VIDEO | filters.Document.VIDEO) & ~filters.COMMAND, handle_video_file
-    ))
-    app.add_handler(MessageHandler(
-        (filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND, handle_photo
-    ))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_message))
 
     print("البوت شغال دلوقتي ✅ ... سيب النافذة مفتوحة عشان يفضل شغال")

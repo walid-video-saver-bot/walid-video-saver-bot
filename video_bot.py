@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 
 import yt_dlp
@@ -215,6 +216,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ولو عندك فيديو إنجليزي من غير ترجمة: ابعتهولي كملف وأنا أرجعهولك "
         "بترجمة عربي محروقة على الفيديو 🇪🇬 (لحد 20 ميجابايت، ده حد تيليجرام).\n\n"
         "وكمان: ابعتلي أي صورة وأحوّلهالك لاستيكر وأضيفه للباكدج بتاعتك 🎨\n\n"
+        "ولو كتبلي أي كلام، مساعد الذكاء الاصطناعي هيرد عليك 🤖\n\n"
         "ملحوظة: أقصى حجم للإرسال 50 ميجابايت، ولو الفيديو أكبر بنزّل لجودة أقل لوحدي."
     )
 
@@ -494,6 +496,69 @@ async def _safe_edit(message, text):
         pass
 
 
+# ============================================================
+#  مساعد الذكاء الاصطناعي للشات العادي (حد يومي عشان الكوتا المجانية)
+# ============================================================
+AI_CHAT_DAILY_CAP = 25
+AI_QUOTA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_chat_quota.json")
+_ai_quota_cache = None
+
+
+def _ai_quota_load():
+    global _ai_quota_cache
+    today = time.strftime("%Y-%m-%d")
+    if _ai_quota_cache is None or _ai_quota_cache.get("date") != today:
+        try:
+            import json
+            with open(AI_QUOTA_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _ai_quota_cache = data if data.get("date") == today else {"date": today, "count": 0}
+        except Exception:
+            _ai_quota_cache = {"date": today, "count": 0}
+    return _ai_quota_cache
+
+
+def _ai_quota_ok() -> bool:
+    return _ai_quota_load()["count"] < AI_CHAT_DAILY_CAP
+
+
+def _ai_quota_bump():
+    q = _ai_quota_load()
+    q["count"] += 1
+    try:
+        import json
+        with open(AI_QUOTA_FILE, "w", encoding="utf-8") as f:
+            json.dump(q, f)
+    except Exception as e:
+        print(f"ai quota save failed: {e}")
+
+
+async def handle_ai_chat(message, context, text):
+    """رسالة نصية من غير لينك: المساعد يرد بالمصري، بحد يومي عشان الترجمة تاخد أولوية الكوتا."""
+    import subtitle_pipeline
+    if not subtitle_pipeline.OPENROUTER_API_KEY.strip():
+        await message.reply_text(
+            "المساعد لسه بيتجهّز 🙂 دلوقتي ابعتلي لينك فيديو أحمّلهولك، أو فيديو إنجليزي أترجمهولك، أو صورة أعملهالك استيكر."
+        )
+        return
+    if not _ai_quota_ok():
+        await message.reply_text(
+            "المساعد وصل للحد المجاني النهارده 🙂 هيرجع يرد عليك بكرة. "
+            "التحميل والترجمة والاستيكرز شغالين عادي."
+        )
+        return
+    history = context.user_data.setdefault("ai_history", [])
+    history.append({"role": "user", "content": text[:2000]})
+    reply = await asyncio.to_thread(subtitle_pipeline.ai_chat_reply, history[-9:])
+    if reply is None:
+        await message.reply_text("المساعد مش راد عليا دلوقتي 😕 جرب بعد شوية.")
+        return
+    _ai_quota_bump()
+    history.append({"role": "assistant", "content": reply[:2000]})
+    del context.user_data["ai_history"][:-8]
+    await message.reply_text(reply[:4000])
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if message is None:
@@ -502,10 +567,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     urls = URL_RE.findall(text)
     if not urls:
-        await message.reply_text(
-            "ده مش لينك 🙂\n"
-            "ابعتلي لينك فيديو (بيبدأ بـ http أو https) وأنا هحمّلهولك."
-        )
+        if text.strip():
+            await handle_ai_chat(message, context, text)
+        else:
+            await message.reply_text(
+                "ابعتلي لينك فيديو أحمّلهولك، أو فيديو إنجليزي أترجمهولك، أو صورة أعملهالك استيكر 🙂"
+            )
         return
 
     url = urls[0]

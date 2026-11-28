@@ -44,7 +44,6 @@ OR_MODELS = [
     ).split(",")
     if m.strip()
 ]
-LLM_BATCH_SIZE = 25
 
 # ffmpeg ثابت (فيه libass + harfbuzz + fribidi) لو الاستضافة مفيهاش ffmpeg
 FFMPEG_STATIC_URL = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
@@ -173,14 +172,119 @@ def transcribe(audio_path):
     return out
 
 
-LLM_SYSTEM_PROMPT = (
-    "You are a professional subtitle translator from English to Arabic. "
-    "Translate each numbered line into clear Modern Standard Arabic (فصحى مبسطة) "
-    "suitable for subtitles: natural, accurate, and concise. "
-    "Keep technical and scientific terms precise (geology, engineering, medicine...); "
-    "use the correct Arabic term and transliterate only when there is no common Arabic equivalent. "
-    "Reply with ONLY the numbered Arabic lines, keeping the exact same numbering."
+ANALYZE_SYSTEM = (
+    "You analyze English video transcripts for a subtitle translator. "
+    "Reply with ONLY a JSON object, no other text: "
+    '{"domain": "<short topic in English>", "terms": ["<key technical or specialized term>", ...]} '
+    "Include at most 12 terms: domain-specific words or names a general translator might get wrong."
 )
+
+CHUNK_SYSTEM = (
+    "You are a professional English-to-Arabic subtitle translator. "
+    "Translate the numbered lines into natural Modern Standard Arabic (فصحى مبسطة) for subtitles: "
+    "context-aware and idiomatic, never word-for-word. "
+    "Keep each translated line under about 42 Arabic characters when possible (subtitle reading speed). "
+    "Use the provided glossary EXACTLY for the terms it lists; write names as commonly written in Arabic. "
+    "Previous lines are context only: do NOT translate or number them. "
+    "Reply with ONLY the translated numbered lines, keeping the exact same numbering."
+)
+
+REVIEW_SYSTEM = (
+    "You are a senior Arabic subtitle reviewer. You get numbered lines with the English source and the Arabic translation. "
+    "Fix literal translation, wrong or inconsistent terminology (use the provided glossary exactly), "
+    "grammar mistakes, and over-long lines (about 42 Arabic characters max when possible). "
+    "Reply with ONLY the final numbered Arabic lines, same numbering, including lines that were already fine."
+)
+
+
+def _or_request(messages, timeout=120):
+    """طلب واحد على سلسلة نماذج OpenRouter المجانية. يرجّع نص الرد أو None."""
+    if not OPENROUTER_API_KEY.strip():
+        return None
+    for model in OR_MODELS:
+        try:
+            resp = requests.post(
+                OR_URL,
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY.strip()}",
+                    "Content-Type": "application/json",
+                },
+                json={"model": model, "messages": messages},
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                print(f"subtitle: llm {model} HTTP {resp.status_code}: {resp.text[:200]}")
+                continue
+            reply = resp.json()["choices"][0]["message"]["content"].strip()
+            if reply:
+                return reply
+        except Exception as e:
+            print(f"subtitle: llm {model} failed: {e}")
+    return None
+
+
+def analyze_transcript(full_text):
+    """تحليل واحد للنص كله قبل الترجمة: الموضوع + أهم المصطلحات. يرجّع (domain, terms)."""
+    reply = _or_request([
+        {"role": "system", "content": ANALYZE_SYSTEM},
+        {"role": "user", "content": full_text[:6000]},
+    ], timeout=60)
+    if not reply:
+        return None, []
+    m = re.search(r"\{.*\}", reply, re.S)
+    if not m:
+        return None, []
+    try:
+        import json
+        data = json.loads(m.group(0))
+        domain = str(data.get("domain") or "").strip() or None
+        terms = [str(t).strip() for t in (data.get("terms") or []) if str(t).strip()][:12]
+        return domain, terms
+    except Exception as e:
+        print(f"subtitle: analyze parse failed: {e}")
+        return None, []
+
+
+def build_glossary(terms):
+    """قاموس إنجليزي->عربي من ويكيبيديا (روابط اللغات بين المقالات): مصطلحات من مصدر حقيقي، مجاني ومن غير مفتاح."""
+    glossary = {}
+    terms = [t for t in terms if t][:12]
+    if not terms:
+        return glossary
+    try:
+        resp = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query", "format": "json",
+                "prop": "langlinks", "lllang": "ar", "lllimit": "max",
+                "redirects": "1",
+                "titles": "|".join(terms),
+            },
+            headers=HTTP_HEADERS,
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            print(f"subtitle: glossary HTTP {resp.status_code}")
+            return glossary
+        pages = (resp.json().get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            en = (page.get("title") or "").strip()
+            ll = page.get("langlinks") or []
+            ar = (ll[0].get("*") or "").strip() if ll else ""
+            ar = re.sub(r"\s*\((توضيح|disambiguation)\)$", "", ar).strip()
+            if en and ar:
+                glossary[en] = ar
+    except Exception as e:
+        print(f"subtitle: glossary lookup failed: {e}")
+    if glossary:
+        print(f"subtitle: glossary built with {len(glossary)} terms from Wikipedia")
+    return glossary
+
+
+def _glossary_text(glossary):
+    if not glossary:
+        return "(empty)"
+    return "\n".join(f"- {en}: {ar}" for en, ar in glossary.items())
 
 
 def _parse_numbered(reply, expected_count):
@@ -195,77 +299,50 @@ def _parse_numbered(reply, expected_count):
     return out
 
 
-def _llm_translate_batch(texts):
-    """يترجم دفعة جُمل بنموذج مجاني من OpenRouter. يرجّع list ترجمات أو None."""
-    if not OPENROUTER_API_KEY.strip():
-        return None
+def _llm_translate_chunk(texts, context_lines, domain, glossary):
+    """ترجمة مجموعة أسطر بسياق اللي قبلها والقاموس. يرجّع list ترجمات أو None."""
     numbered = "\n".join(f"{i}. {t}" for i, t in enumerate(texts, 1))
-    for model in OR_MODELS:
-        try:
-            resp = requests.post(
-                OR_URL,
-                headers={
-                    "Authorization": f"Bearer {OPENROUTER_API_KEY.strip()}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": LLM_SYSTEM_PROMPT},
-                        {"role": "user", "content": numbered},
-                    ],
-                },
-                timeout=120,
-            )
-            if resp.status_code != 200:
-                print(f"subtitle: llm {model} HTTP {resp.status_code}: {resp.text[:200]}")
-                continue
-            data = resp.json()
-            reply = data["choices"][0]["message"]["content"]
-            parsed = _parse_numbered(reply, len(texts))
-            if len(parsed) >= max(1, int(len(texts) * 0.8)):
-                return [parsed.get(i) for i in range(1, len(texts) + 1)]
-            print(f"subtitle: llm {model} parsed {len(parsed)}/{len(texts)} lines")
-        except Exception as e:
-            print(f"subtitle: llm {model} failed: {e}")
+    user_parts = []
+    if domain:
+        user_parts.append(f"Video topic: {domain}")
+    user_parts.append("Glossary (use these Arabic terms exactly):\n" + _glossary_text(glossary))
+    if context_lines:
+        ctx = "\n".join(f"  {t}" for t in context_lines)
+        user_parts.append("Previous lines (context only, do NOT translate):\n" + ctx)
+    user_parts.append("Translate these numbered lines:\n" + numbered)
+    reply = _or_request([
+        {"role": "system", "content": CHUNK_SYSTEM},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ])
+    if reply is None:
+        return None
+    parsed = _parse_numbered(reply, len(texts))
+    if len(parsed) >= max(1, int(len(texts) * 0.8)):
+        return [parsed.get(i) for i in range(1, len(texts) + 1)]
+    print(f"subtitle: llm chunk parsed {len(parsed)}/{len(texts)} lines")
     return None
 
 
-CHAT_SYSTEM_PROMPT = (
-    "أنت مساعد ودود بترد بالعربي المصري في بوت تليجرام. "
-    "ردودك قصيرة وطبيعية ومن غير أي رموز تنسيق (ممنوع النجوم والماركداون) لأنك في شات عادي. "
-    "البوت بيحمّل فيديوهات من لينكات يوتيوب وتيك توك وفيسبوك وتويتر، "
-    "وبيترجم الفيديوهات الإنجليزي للعربي على الفيديو، وبيحوّل الصور لاستيكرز. "
-    "رد على قد السؤال ومتطوّلش."
-)
-
-
-def ai_chat_reply(history):
-    """يرد على رسالة شات بنموذج مجاني من OpenRouter. history = [{role, content}]. يرجّع نص أو None."""
-    if not OPENROUTER_API_KEY.strip():
+def _llm_review_batch(pairs, domain, glossary):
+    """مراجعة دفعة من (الأصل، الترجمة): اتساق المصطلحات والطبيعية والطول. يرجّع list أو None."""
+    numbered = "\n".join(
+        f"{i}. EN: {en}\n    AR: {ar}" for i, (en, ar) in enumerate(pairs, 1)
+    )
+    user_parts = []
+    if domain:
+        user_parts.append(f"Video topic: {domain}")
+    user_parts.append("Glossary (use these Arabic terms exactly):\n" + _glossary_text(glossary))
+    user_parts.append("Review and finalize these numbered lines:\n" + numbered)
+    reply = _or_request([
+        {"role": "system", "content": REVIEW_SYSTEM},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ])
+    if reply is None:
         return None
-    for model in OR_MODELS:
-        try:
-            resp = requests.post(
-                OR_URL,
-                headers={
-                    "Authorization": f"Bearer {OPENROUTER_API_KEY.strip()}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [{"role": "system", "content": CHAT_SYSTEM_PROMPT}] + list(history),
-                },
-                timeout=60,
-            )
-            if resp.status_code != 200:
-                print(f"chat: llm {model} HTTP {resp.status_code}: {resp.text[:200]}")
-                continue
-            reply = resp.json()["choices"][0]["message"]["content"].strip()
-            if reply:
-                return reply
-        except Exception as e:
-            print(f"chat: llm {model} failed: {e}")
+    parsed = _parse_numbered(reply, len(pairs))
+    if len(parsed) >= max(1, int(len(pairs) * 0.8)):
+        return [parsed.get(i) for i in range(1, len(pairs) + 1)]
+    print(f"subtitle: review parsed {len(parsed)}/{len(pairs)} lines")
     return None
 
 
@@ -283,22 +360,36 @@ def _translate_one(text):
     return "".join(part[0] for part in data[0] if part and part[0]).strip()
 
 
+LLM_CHUNK_SIZE = 15       # سطر في كل طلب ترجمة (سياق أوضح من الدفعات الكبيرة)
+LLM_CONTEXT_LINES = 3     # أسطر سابقة بتتبعت كسياق بس
+LLM_REVIEW_BATCH = 30     # سطر في كل طلب مراجعة
+
+
 def translate_utterances(utterances):
-    """يضيف مفتاح 'ar' لكل جملة: ذكاء اصطناعي أولًا، وجوجل كاحتياطي.
-    لو الاتنين وقعوا تمامًا يوقف برسالة واضحة."""
+    """يضيف مفتاح 'ar' لكل جملة: تحليل الموضوع + قاموس ويكيبيديا + ترجمة بالسياق + مراجعة أخيرة.
+    جوجل احتياطي أخير لأي سطر ناقص. لو كل الخدمات وقعت يوقف برسالة واضحة."""
     used_llm = False
-    for start in range(0, len(utterances), LLM_BATCH_SIZE):
-        batch = utterances[start:start + LLM_BATCH_SIZE]
-        translated = _llm_translate_batch([u["text"] for u in batch])
+    texts = [u["text"] for u in utterances]
+
+    domain, glossary = None, {}
+    if OPENROUTER_API_KEY.strip() and texts:
+        domain, terms = analyze_transcript(" ".join(texts))
+        if domain:
+            print(f"subtitle: video domain: {domain}")
+        if terms:
+            glossary = build_glossary(terms)
+
+    # ترجمة على دفعات صغيرة، كل دفعة معاها سياق الأسطر اللي قبلها
+    for start in range(0, len(utterances), LLM_CHUNK_SIZE):
+        chunk = utterances[start:start + LLM_CHUNK_SIZE]
+        ctx = texts[max(0, start - LLM_CONTEXT_LINES):start]
+        translated = _llm_translate_chunk([u["text"] for u in chunk], ctx, domain, glossary)
         if translated is not None:
             used_llm = True
-            for u, ar in zip(batch, translated):
-                if ar:
-                    u["ar"] = ar
-                else:
-                    u["ar"] = None  # سطر ناقص من رد النموذج - يتكمل بجوجل تحت
+            for u, ar in zip(chunk, translated):
+                u["ar"] = ar if ar else None
         else:
-            for u in batch:
+            for u in chunk:
                 u["ar"] = None
 
     # أي سطر من غير ترجمة ذكية يتكمل بجوجل
@@ -315,6 +406,21 @@ def translate_utterances(utterances):
             if failures >= 4:
                 raise SubtitleError("خدمة الترجمة مش راضية دلوقتي 😕 جرب تاني بعد شوية.")
             u["ar"] = u["text"]  # سطر أو اتنين بالإنجليزي أحسن من لاشيء
+
+    # مراجعة أخيرة للاتساق والطبيعية (لو الترجمة الذكية اشتغلت)
+    if used_llm:
+        reviewed = 0
+        for start in range(0, len(utterances), LLM_REVIEW_BATCH):
+            batch = utterances[start:start + LLM_REVIEW_BATCH]
+            fixed = _llm_review_batch([(u["text"], u["ar"]) for u in batch], domain, glossary)
+            if fixed is not None:
+                for u, ar in zip(batch, fixed):
+                    if ar:
+                        u["ar"] = ar
+                        reviewed += 1
+        if reviewed:
+            print(f"subtitle: review pass finalized {reviewed} lines")
+
     if used_llm:
         print("subtitle: translation via AI (OpenRouter)")
     else:

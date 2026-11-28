@@ -250,9 +250,9 @@ async def handle_video_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await tg_file.download_to_drive(input_path)
 
         stage_texts = {
-            "extract": "بطلّع الصوت من الفيديو... 🎬",
+            "extract": "بطلّع الصوت وبنقّيه من الضوضاء... 🎬",
             "transcribe": "بسمع الكلام وبفرّغه إنجليزي... 🎧",
-            "translate": "بترجم للعربي... 🌍",
+            "translate": "بترجم بالعربي بالذكاء الاصطناعي... 🤖",
             "burn": "بحط الترجمة على الفيديو (دي بتاخد وقت)... 🔥",
         }
 

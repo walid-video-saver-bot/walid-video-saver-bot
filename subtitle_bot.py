@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -131,6 +132,24 @@ async def handle_sub_consent(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await _process_subtitle(query.message.chat, status, file_id, size, context)
 
 
+async def _heartbeat(status, state, stop):
+    """يعدّل رسالة الحالة كل 45 ثانية عشان يبان إن الشغل ماشي مش واقف.
+    (سيرفر الاستضافة بطيء، والفيديو الدقيقتين ممكن ياخد وقت طويل في الحرق.)"""
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=45)
+        except asyncio.TimeoutError:
+            pass
+        if stop.is_set():
+            break
+        mins, secs = divmod(int(time.monotonic() - state["start"]), 60)
+        label = state.get("label") or "بشتغل على الفيديو..."
+        try:
+            await status.edit_text(f"{label}\n⏳ شغال بقالي {mins}:{secs:02d}، فاضل شوية")
+        except Exception:
+            pass
+
+
 async def _process_subtitle(chat, status, file_id, size, context):
     """الترجمة نفسها: تنزيل الفيديو، التفريغ، الترجمة، الحرق، الإرسال."""
     import subtitle_pipeline
@@ -160,6 +179,11 @@ async def _process_subtitle(chat, status, file_id, size, context):
     stop_event = asyncio.Event()
     action_task = asyncio.create_task(send_action_loop(chat, stop_event))
 
+    # نبض: نطمن المستخدم إن الشغل شغال، مش واقف
+    hb_state = {"start": time.monotonic(), "label": "وصلني الفيديو ✅ ببدأ الشغل عليه..."}
+    hb_stop = asyncio.Event()
+    hb_task = asyncio.create_task(_heartbeat(status, hb_state, hb_stop))
+
     work_dir = tempfile.mkdtemp(prefix="subbot_")
     try:
         tg_file = await context.bot.get_file(file_id)
@@ -178,6 +202,7 @@ async def _process_subtitle(chat, status, file_id, size, context):
         def on_stage(stage):
             text = stage_texts.get(stage)
             if text:
+                hb_state["label"] = text
                 asyncio.run_coroutine_threadsafe(_safe_edit(status, text), loop)
 
         try:
@@ -197,6 +222,8 @@ async def _process_subtitle(chat, status, file_id, size, context):
             print(f"subtitle pipeline crashed: {e}")
             await status.edit_text("حصلت مشكلة غير متوقعة وأنا بترجم 😕 جرب تاني بعد شوية.")
             return
+
+        hb_stop.set()  # الترجمة خلصت، نوقف النبض قبل رسالة النهاية
 
         if os.path.getsize(out_path) > MAX_FILE_SIZE:
             await status.edit_text(
@@ -226,6 +253,8 @@ async def _process_subtitle(chat, status, file_id, size, context):
         except Exception:
             await status.edit_text("الترجمة خلصت بس حصلت مشكلة وأنا ببعت الفيديو 😕 جرب تاني.")
     finally:
+        hb_stop.set()
+        hb_task.cancel()
         stop_event.set()
         action_task.cancel()
         shutil.rmtree(work_dir, ignore_errors=True)

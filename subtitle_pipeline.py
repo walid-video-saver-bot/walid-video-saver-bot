@@ -50,8 +50,24 @@ FFMPEG_STATIC_URL = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-am
 # خط عربي واضح (Amiri) - بنزّله مرة واحدة عشان libass يلاقيه على أي استضافة
 FONT_URL = "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf"
 
-LOCAL_BIN = os.path.expanduser("~/.local/bin")
-FONT_DIR = os.path.expanduser("~/.local/share/bot-fonts")
+def _writable_base() -> str:
+    """مسار قابل للكتابة على الاستضافة: /data لو موجود، وإلا /tmp. (هوم المستخدم للقراءة فقط)"""
+    for cand in ("/data", tempfile.gettempdir()):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write-probe")
+            with open(probe, "w") as f:
+                f.write("x")
+            os.remove(probe)
+            return cand
+        except Exception:
+            continue
+    return tempfile.gettempdir()
+
+
+_BOT_BASE = _writable_base()
+LOCAL_BIN = os.path.join(_BOT_BASE, "bot-bin")
+FONT_DIR = os.path.join(_BOT_BASE, "bot-fonts")
 FONT_PATH = os.path.join(FONT_DIR, "Amiri-Regular.ttf")
 
 # حد تيليجرام لتنزيل الملفات للبوتات: 20 ميجابايت

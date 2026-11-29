@@ -7,6 +7,7 @@
 
 import asyncio
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -28,12 +29,38 @@ SUBTITLE_BOT_TOKEN = os.environ.get("SUBTITLE_BOT_TOKEN", "")
 # حد تيليجرام لإرسال الملفات من البوتات: 50 ميجابايت
 MAX_FILE_SIZE = 49 * 1024 * 1024
 
+# ============================================================
+#  روابط الفيديو: البوت ينزّل الفيديو بنفسه على السيرفر
+#  (تيليجرام بيمنع البوتات من تنزيل ملفات أكبر من 20 ميجا،
+#   فاللينك بيلف على الحد ده)
+# ============================================================
+MAX_LINK_SECONDS = 600                  # أقصى طول فيديو: 10 دقايق
+MAX_LINK_BYTES = 200 * 1024 * 1024      # أقصى حجم بعد التنزيل
+LINK_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+LINK_QUALITY = "480"                    # جودة خفيفة مناسبة لرام 256 ميجا
+
+
+class LinkError(Exception):
+    """خطأ في لينك الفيديو، ومعاه رسالة جاهزة للمستخدم."""
+
+    def __init__(self, user_message):
+        super().__init__(user_message)
+        self.user_message = user_message
+
+
+def _first_url(text):
+    """أول لينك في الرسالة، أو None."""
+    m = LINK_URL_RE.search(text or "")
+    return m.group(0) if m else None
+
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً 👋 أنا بوت ترجمة الفيديوهات.\n"
-        "ابعتلي ملف فيديو إنجليزي (حتى 20 ميجابايت) وأنا هسمع الكلام وأترجمه "
-        "بالذكاء الاصطناعي وأرجعهولك بترجمة عربي محروقة على الفيديو، ومعاه ملف الترجمة كمان 📄"
+        "ابعتلي ملف فيديو إنجليزي (حتى 20 ميجابايت) أو لينك فيديو (تيك توك، إنستجرام، "
+        "إكس، فيسبوك...) وأنا هسمع الكلام وأترجمه بالذكاء الاصطناعي وأرجعهولك "
+        "بترجمة عربي محروقة على الفيديو، ومعاه ملف الترجمة كمان 📄\n"
+        "اللينك بيشتغل لحد 10 دقايق فيديو."
     )
 
 
@@ -123,7 +150,12 @@ async def handle_sub_consent(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await query.answer()
     chat_id = query.message.chat_id
     _privacy_mark(chat_id)
+    link = context.user_data.pop("sub_pending_link", None)
     data = context.user_data.pop("sub_pending_file", None)
+    if link:
+        status = await query.edit_message_text("تمام ✅ هبدأ أنزّل الفيديو من اللينك...")
+        await _process_subtitle(query.message.chat, status, None, 0, context, link=link)
+        return
     if not data:
         await query.edit_message_text("ابعت الفيديو تاني 🙂 وهتلاقي نفس الزرار.")
         return
@@ -150,8 +182,63 @@ async def _heartbeat(status, state, stop):
             pass
 
 
-async def _process_subtitle(chat, status, file_id, size, context):
-    """الترجمة نفسها: تنزيل الفيديو، التفريغ، الترجمة، الحرق، الإرسال."""
+def _probe_link(url):
+    """معلومات الفيديو (المدة والاسم) من غير تحميل."""
+    import video_bot
+
+    if video_bot._is_youtube(url) and video_bot._yt_in_cooldown():
+        raise LinkError(video_bot.YT_DOWN_MESSAGE)
+    last_err = None
+    for _client, opts in video_bot._opts_with_client({"skip_download": True}, url):
+        try:
+            with video_bot.yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and info.get("entries"):
+                info = info["entries"][0]
+            return info or {}
+        except Exception as e:
+            last_err = e
+            print(f"link probe failed: {e}")
+    raise LinkError(video_bot.friendly_download_error(last_err, url))
+
+
+async def _download_link(url, work_dir, hb_state):
+    """ينزّل فيديو اللينك على السيرفر ويرجّع مساره (بحد أقصى 10 دقايق)."""
+    import video_bot
+
+    def note(text):
+        hb_state["label"] = text
+
+    if not video_bot._HEAVY_LOCK.acquire(blocking=False):
+        raise LinkError("فيه فيديو تاني بيتحمّل دلوقتي ⏳ استنى شوية وجرب تاني.")
+    try:
+        note("بشوف اللينك وأتأكد من طول الفيديو... 🔎")
+        info = await asyncio.wait_for(asyncio.to_thread(_probe_link, url), timeout=240)
+        duration = info.get("duration")
+        if duration and float(duration) > MAX_LINK_SECONDS:
+            mins = max(1, int(float(duration) // 60))
+            raise LinkError(
+                f"الفيديو ده طوله {mins} دقيقة، وأنا بترجم لحد "
+                f"{MAX_LINK_SECONDS // 60} دقايق على السيرفر ده 📏\n"
+                "ابعت فيديو أقصر أو جزء منه."
+            )
+        title = (info.get("title") or "").strip()
+        note(("بنزّل الفيديو: " + title[:60] + " ⬇️") if title else "بنزّل الفيديو... ⬇️")
+        path = await asyncio.wait_for(
+            asyncio.to_thread(video_bot.download_video, url, work_dir, LINK_QUALITY),
+            timeout=900,
+        )
+        if os.path.getsize(path) > MAX_LINK_BYTES:
+            raise LinkError("الفيديو نزل بس حجمه كبير أوي على السيرفر ده 📦 جرب فيديو أقصر.")
+        return path
+    except asyncio.TimeoutError:
+        raise LinkError("التنزيل خد وقت أطول من اللازم ⏱️ جرب فيديو أقصر أو تاني بعد شوية.")
+    finally:
+        video_bot._HEAVY_LOCK.release()
+
+
+async def _process_subtitle(chat, status, file_id, size, context, link=None):
+    """الترجمة نفسها: تنزيل الفيديو (من تيليجرام أو من لينك)، التفريغ، الترجمة، الحرق، الإرسال."""
     import subtitle_pipeline
 
     if not subtitle_pipeline.DEEPGRAM_API_KEY.strip():
@@ -162,11 +249,12 @@ async def _process_subtitle(chat, status, file_id, size, context):
             await chat.send_message(text)
         return
 
-    if size and size > subtitle_pipeline.MAX_INPUT_SIZE:
+    if not link and size and size > subtitle_pipeline.MAX_INPUT_SIZE:
         text = (
             "الفيديو ده أكبر من 20 ميجابايت 📦\n"
             "تيليجرام مش بيسمح للبوتات تنزّل ملفات أكبر من كده. "
-            "لو تقدر تبعت نسخة أصغر أو فيديو أقصر هقدر أترجمهولك."
+            "ابعتلي لينك الفيديو بدل الملف وأنا أنزّله بنفسي (لحد 10 دقايق)، "
+            "أو ابعت نسخة أصغر."
         )
         if status:
             await _safe_edit(status, text)
@@ -185,10 +273,18 @@ async def _process_subtitle(chat, status, file_id, size, context):
     hb_task = asyncio.create_task(_heartbeat(status, hb_state, hb_stop))
 
     work_dir = tempfile.mkdtemp(prefix="subbot_")
+    loop = asyncio.get_running_loop()
     try:
-        tg_file = await context.bot.get_file(file_id)
-        input_path = os.path.join(work_dir, "input_video.mp4")
-        await tg_file.download_to_drive(input_path)
+        if link:
+            try:
+                input_path = await _download_link(link, work_dir, hb_state)
+            except LinkError as e:
+                await _safe_edit(status, e.user_message)
+                return
+        else:
+            tg_file = await context.bot.get_file(file_id)
+            input_path = os.path.join(work_dir, "input_video.mp4")
+            await tg_file.download_to_drive(input_path)
 
         stage_texts = {
             "extract": "بطلّع الصوت وبنقّيه من الضوضاء... 🎬",
@@ -196,8 +292,6 @@ async def _process_subtitle(chat, status, file_id, size, context):
             "translate": "بترجم بالعربي بالذكاء الاصطناعي... 🤖",
             "burn": "بحط الترجمة على الفيديو (دي بتاخد وقت)... 🔥",
         }
-
-        loop = asyncio.get_running_loop()
 
         def on_stage(stage):
             text = stage_texts.get(stage)
@@ -267,10 +361,23 @@ async def _safe_edit(message, text):
         pass
 
 async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message:
-        await update.message.reply_text(
-            "ابعتلي ملف فيديو إنجليزي وأنا أترجمهولك بالعربي 🙂 (حتى 20 ميجابايت)"
-        )
+    message = update.message
+    if not message:
+        return
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    url = _first_url(text)
+    if url:
+        if not _privacy_seen(message.chat_id):
+            context.user_data["sub_pending_link"] = url
+            buttons = [[InlineKeyboardButton("✅ موافق، ابدأ الترجمة", callback_data="sub|ok")]]
+            await message.reply_text(PRIVACY_NOTICE, reply_markup=InlineKeyboardMarkup(buttons))
+            return
+        await _process_subtitle(message.chat, None, None, 0, context, link=url)
+        return
+    await message.reply_text(
+        "ابعتلي ملف فيديو إنجليزي (حتى 20 ميجابايت) أو لينك فيديو "
+        "(تيك توك، إنستجرام، إكس...) وأنا أترجمهولك بالعربي 🙂"
+    )
 
 
 def run_subtitle_bot():

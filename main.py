@@ -8,6 +8,11 @@
 
 import threading
 
+try:
+    import dl_api
+except Exception as e:
+    print("dl_api not started:", e)
+
 import jobs_bot
 import sticker_bot
 import subtitle_bot

@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 
 import yt_dlp
@@ -84,8 +86,43 @@ BASE_YDL_OPTS = {
     "retries": 3,
 }
 
+# ============================================================
+#  حماية السيرفر (256 ميجا رام بس): تحميل واحد في نفس الوقت
+# ============================================================
+_HEAVY_LOCK = threading.Semaphore(1)
+
+# يوتيوب محجوب من IP الاستضافة: بعد أول فشل بنرفض الطلبات بسرعة نص ساعة
+# بدل ما كل طلب يحرق محاولات كتير ويوقّع التطبيق
+_YT_BLOCKED_UNTIL = 0.0
+_YT_BLOCK_SECONDS = 1800
+YT_DOWN_MESSAGE = "❌ المنصة رافضة التحميل دلوقتي، جرب تاني بعد شوية."
+
+
+def _yt_in_cooldown() -> bool:
+    return time.time() < _YT_BLOCKED_UNTIL
+
+
+def _yt_note_failure() -> None:
+    global _YT_BLOCKED_UNTIL
+    _YT_BLOCKED_UNTIL = time.time() + _YT_BLOCK_SECONDS
+
 # مساعد يوتيوب: PO-token عشان نعدّي فحص البوتات (بيتجهز في start.sh على الاستضافة)
-POT_SERVER_HOME = os.environ.get("POT_SERVER_HOME", os.path.expanduser("~/pot-server"))
+def _writable_base() -> str:
+    """مسار قابل للكتابة على الاستضافة: /data لو موجود، وإلا /tmp. (هوم المستخدم للقراءة فقط)"""
+    for cand in ("/data", tempfile.gettempdir()):
+        try:
+            probe = os.path.join(cand, ".write-probe")
+            with open(probe, "w") as f:
+                f.write("x")
+            os.remove(probe)
+            return cand
+        except Exception:
+            continue
+    return tempfile.gettempdir()
+
+
+_BOT_BASE = _writable_base()
+POT_SERVER_HOME = os.environ.get("POT_SERVER_HOME", os.path.join(_BOT_BASE, "pot-server"))
 POT_SCRIPT = os.path.join(POT_SERVER_HOME, "build", "generate_once.js")
 
 
@@ -95,6 +132,69 @@ def _is_youtube(url: str) -> bool:
 
 def _is_twitter(url: str) -> bool:
     return "twitter.com" in url or "x.com" in url
+
+
+TWITTER_STATUS_RE = re.compile(r"/status(?:es)?/(\d+)")
+
+
+def _twitter_status_id(url: str):
+    m = TWITTER_STATUS_RE.search(url)
+    return m.group(1) if m else None
+
+
+def _fxtwitter_tweet(url: str) -> dict:
+    """فولباك مجاني لتغريدات X اللي yt-dlp بيرفضها من غير تسجيل دخول (المحتوى الحساس)."""
+    status_id = _twitter_status_id(url)
+    if not status_id:
+        raise RuntimeError("fxtwitter: no status id in url")
+    api = f"https://api.fxtwitter.com/i/status/{status_id}"
+    req = urllib.request.Request(api, headers={"User-Agent": "curl/8"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+    if data.get("code") != 200 or not data.get("tweet"):
+        raise RuntimeError(f"fxtwitter: {data.get('message') or 'no tweet'}")
+    return data["tweet"]
+
+
+def _is_twitter_no_video(err) -> bool:
+    return "no video could be found" in str(err).lower()
+
+
+def _ffmpeg_bin():
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        from subtitle_pipeline import ensure_ffmpeg
+        return ensure_ffmpeg()
+    except Exception:
+        return None
+
+
+def _download_twitter_direct(url: str, work_dir: str, choice: str) -> str:
+    """تحميل مباشر لفيديو تغريدة عن طريق fxtwitter لما yt-dlp يتمنع (محتوى حساس)."""
+    tweet = _fxtwitter_tweet(url)
+    videos = (tweet.get("media") or {}).get("videos") or []
+    video_url = videos[0].get("url") if videos else None
+    if not video_url:
+        raise RuntimeError("No video could be found in this tweet")
+    tmp_path = os.path.join(work_dir, "video_direct.mp4")
+    req = urllib.request.Request(video_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(tmp_path, "wb") as f:
+        shutil.copyfileobj(r, f)
+    if choice == "audio":
+        ffmpeg = _ffmpeg_bin()
+        if not ffmpeg:
+            raise RuntimeError("audio conversion unavailable")
+        out = os.path.join(work_dir, "video.m4a")
+        subprocess.run(
+            [ffmpeg, "-y", "-i", tmp_path, "-vn", "-c:a", "aac", "-b:a", "128k", out],
+            check=True, capture_output=True, timeout=180,
+        )
+        return out
+    out = os.path.join(work_dir, "video.mp4")
+    os.replace(tmp_path, out)
+    return out
 
 
 def _pot_available() -> bool:
@@ -110,9 +210,16 @@ def _opts_with_client(extra, url: str = ""):
             "youtubepot-bgutilscript": {"server_home": [POT_SERVER_HOME]},
         }
         yield "pot", opts
-    for client in YOUTUBE_CLIENTS:
+    clients = YOUTUBE_CLIENTS
+    if url and _is_youtube(url) and not _pot_available():
+        # من غير مساعد PO-token يوتيوب بيرفض على طول: محاولات أقل عشان الرام
+        clients = YOUTUBE_CLIENTS[:3]
+    for client in clients:
         opts = dict(BASE_YDL_OPTS)
         opts.update(extra)
+        if url and _is_youtube(url):
+            opts["retries"] = 1
+            opts["socket_timeout"] = 15
         if client:
             opts["extractor_args"] = {"youtube": {"player_client": [client]}}
         yield client, opts
@@ -120,6 +227,8 @@ def _opts_with_client(extra, url: str = ""):
 
 def get_video_title(url: str) -> str:
     """يجيب اسم الفيديو (وبيتأكد إن اللينك شغال) من غير تحميل."""
+    if _is_youtube(url) and _yt_in_cooldown():
+        raise RuntimeError("youtube: blocked (cooldown, skipped)")
     last_err = None
     rounds = 2 if _is_twitter(url) else 1
     for _ in range(rounds):
@@ -131,11 +240,20 @@ def get_video_title(url: str) -> str:
             except Exception as e:
                 last_err = e
                 print(f"info failed with player_client={client}: {e}")
+    if _is_twitter(url) and _is_twitter_no_video(last_err):
+        try:
+            tweet = _fxtwitter_tweet(url)
+            text = (tweet.get("text") or "").strip()
+            return text or "فيديو"
+        except Exception as e:
+            print(f"fxtwitter title fallback failed: {e}")
     raise last_err
 
 
 def download_video(url: str, work_dir: str, choice: str) -> str:
     """يحمّل الفيديو/الصوت بالجودة المطلوبة ويرجع مسار الملف."""
+    if _is_youtube(url) and _yt_in_cooldown():
+        raise RuntimeError("youtube: blocked (cooldown, skipped)")
     outtmpl = os.path.join(work_dir, "video.%(ext)s")
     selector = FORMAT_SELECTORS.get(choice, FORMAT_SELECTORS["best"])
     last_err = None
@@ -157,6 +275,9 @@ def download_video(url: str, work_dir: str, choice: str) -> str:
             continue
         break
     else:
+        if _is_twitter(url) and _is_twitter_no_video(last_err):
+            print("yt-dlp blocked by sensitive-content wall, trying fxtwitter direct")
+            return _download_twitter_direct(url, work_dir, choice)
         raise last_err
 
     for name in os.listdir(work_dir):
@@ -165,20 +286,85 @@ def download_video(url: str, work_dir: str, choice: str) -> str:
     raise RuntimeError("الملف اتنزّل بس مش لاقيه")
 
 
-def friendly_download_error(err) -> str:
-    """رسالة عربية واضحة على قد نوع المشكلة."""
+# صياغة الأخطاء غير المعروفة بالذكاء الاصطناعي، بحد يومي صغير عشان كوتا الترجمة ليها الأولوية
+_ERR_AI_USAGE = {"date": "", "count": 0}
+_ERR_AI_DAILY_CAP = 25
+
+
+def _ai_phrase_error(err):
+    """يصيغ سبب خطأ غير معروف بالعامية المصرية. يرجّع None لو الذكاء الاصطناعي مش متاح."""
+    today = time.strftime("%Y-%m-%d")
+    if _ERR_AI_USAGE["date"] != today:
+        _ERR_AI_USAGE["date"] = today
+        _ERR_AI_USAGE["count"] = 0
+    if _ERR_AI_USAGE["count"] >= _ERR_AI_DAILY_CAP:
+        return None
+    try:
+        from subtitle_pipeline import _or_request
+    except Exception:
+        return None
+    reply = _or_request([
+        {"role": "system", "content": (
+            "إنت بتوصل سبب فشل تحميل فيديو لمستخدم بوت تيليجرام، بالعامية المصرية، "
+            "في جملة أو اتنين كحد أقصى، من غير مقدمات. ابدأ بإيموجي مناسب. "
+            "لو السبب غامض، قول إن المنصة رافضة التحميل دلوقتي وخلاص."
+        )},
+        {"role": "user", "content": f"الخطأ التقني اللي حصل: {str(err)[:400]}"},
+    ], timeout=20)
+    if reply:
+        _ERR_AI_USAGE["count"] += 1
+        return reply.strip()
+    return None
+
+
+def friendly_download_error(err, url: str = "") -> str:
+    """رسالة بالعامية بتوضح سبب فشل التحميل بالظبط، على قد نوع المشكلة."""
     s = str(err).lower()
-    if "no video could be found" in s or "protected" in s or "private" in s:
-        return ("الفيديو ده مش متاح 🔒\n"
-                "يمكن اتحذف، أو الحساب مقفول/برايفت، أو المنصة مانعة الوصول ليه.")
-    if "sign in to confirm" in s:
+    if "youtube:" in s and "skipped" in s:
+        return YT_DOWN_MESSAGE
+    if "fxtwitter" in s:
+        return ("التغريدة دي مش متاحة ❌\n"
+                "غالبًا اتحذفت، أو الحساب اتقفل/اتحظر.")
+    if "no video could be found" in s and _is_twitter(url):
+        return ("اللينك ده مفيهوش فيديو قابل للتحميل 🎬\n"
+                "يمكن التغريدة صور بس، أو تويتر مانع الوصول ليها (محتوى حساس/حساب مقفول).")
+    if "no video could be found" in s or "no video" in s:
+        return "اللينك ده مفيهوش فيديو 🎬 يمكن البوست صور أو نص بس."
+    if "private" in s or "protected" in s:
+        return ("الفيديو ده برايفت 🔒\n"
+                "الحساب مقفول، ومفيش غير متابعينه يقدروا يشوفوه.")
+    if "has been removed" in s or "deleted" in s or "no longer available" in s or "removed by" in s:
+        return ("الفيديو اتحذف 🗑️\n"
+                "اللينك شغال، بس الفيديو نفسه مش موجود على المنصة.")
+    if "confirm your age" in s or "age-restricted" in s or "age restricted" in s:
+        return ("الفيديو عليه قيد عمري 🔞\n"
+                "المنصة بتطلب حساب مسجل بعمر معين، والبوت مش بيسجل دخول.")
+    if "sign in to confirm" in s or "not a bot" in s:
         return ("يوتيوب رافض السيرفر دلوقتي 🤖\n"
-                "دي مشكلة من يوتيوب نفسه مع السيرفرات، بنشتغل عليها. جرب تاني بعد شوية.")
-    if "login" in s or "sign in" in s or "empty media response" in s or "rate-limit" in s:
-        return ("المنصة دي محتاجة تسجيل دخول من السيرفر وده مش متاح عندنا دلوقتي 😕\n"
-                "إنستجرام بالذات بيقفل التحميل من غير حساب مسجل.")
+                "يوتيوب شاكك إن الطلبات آلية. جرب تاني بعد شوية.")
+    if "rate-limit" in s or "rate limit" in s or "too many requests" in s or " 429" in s:
+        return ("المنصة وقفت الطلبات مؤقتًا ⏳\n"
+                "طلبات كتير في وقت قصير. جرب بعد شوية.")
+    if "login" in s or "sign in" in s or "empty media response" in s:
+        return ("المنصة دي محتاجة تسجيل دخول 👤\n"
+                "زي إنستجرام مثلًا، بتقفل التحميل من غير حساب مسجل.")
+    if "not available in your country" in s or "geo-restricted" in s or "geo restricted" in s or "region" in s:
+        return ("الفيديو محجوب جغرافيًا 🌍\n"
+                "المحتوى ده مش متاح في منطقة السيرفر.")
+    if "unsupported url" in s or "unsupported" in s:
+        return ("الموقع ده مش مدعوم 🚫\n"
+                "البوت بيحمّل من يوتيوب وتيك توك وفيسبوك وإنستجرام وX بس.")
+    if "404" in s:
+        return ("اللينك مش موجود ❌\n"
+                "اتأكد إن اللينك سليم ومكتمل.")
+    if "timed out" in s or "timeout" in s:
+        return ("الاتصال بالمنصة خد وقت طويل وقطع ⏱️\n"
+                "جرب تاني بعد شوية.")
+    ai = _ai_phrase_error(err)
+    if ai:
+        return ai
     return ("مقدرتش أحمّل الفيديو ده 😕\n"
-            "ممكن الفيديو يكون خاص/محمي، أو الموقع رافض التحميل دلوقتي. جرب لينك تاني.")
+            "السبب التقني: " + str(err)[:150])
 
 
 def download_with_fallback(url: str, work_dir: str, choice: str):
@@ -237,7 +423,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             asyncio.to_thread(get_video_title, url), timeout=120
         )
     except Exception as e:
-        await message.reply_text(friendly_download_error(e))
+        if _is_youtube(url):
+            _yt_note_failure()
+        await message.reply_text(await asyncio.to_thread(friendly_download_error, e, url))
         return
 
     # نخزن اللينك عشان زرار الجودة يعرف هو أنهي فيديو
@@ -276,6 +464,12 @@ async def handle_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("اللينك ده خلص من الذاكرة 🙂 ابعته تاني واختار على طول.")
         return
 
+    if not _HEAVY_LOCK.acquire(blocking=False):
+        await query.edit_message_text(
+            "في فيديو تاني بيتحمّل دلوقتي ⏳ استنى شوية وجرب تاني."
+        )
+        return
+
     label = dict(QUALITY_CHOICES).get(choice, choice)
     await query.edit_message_text(f"بيتحمّل دلوقتي ({label})... ⏳")
 
@@ -297,7 +491,9 @@ async def handle_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         except Exception as e:
-            await chat.send_message(friendly_download_error(e))
+            if _is_youtube(url):
+                _yt_note_failure()
+            await chat.send_message(await asyncio.to_thread(friendly_download_error, e, url))
             return
 
         size = os.path.getsize(file_path)
@@ -336,10 +532,19 @@ async def handle_quality(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stop_event.set()
         action_task.cancel()
         shutil.rmtree(work_dir, ignore_errors=True)
+        _HEAVY_LOCK.release()
 
 
 def start_health_server():
     """خادم HTTP صغير لصفحة الصحة - منصة الاستضافة بتتأكد بيه إن البوت شغال."""
+    # لو dl_api شغال، هو اللي ماسك البورت (سيرفر واحد بس يقدر يسمع على PORT)
+    try:
+        import dl_api
+        if getattr(dl_api, "STARTED", False):
+            print("health: dl_api owns the web port ✅")
+            return
+    except Exception as e:
+        print("health: dl_api not available:", e)
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -365,7 +570,7 @@ def _ensure_pot_helper():
         import urllib.request
         import zipfile
 
-        deno_bin = os.path.expanduser("~/.local/bin")
+        deno_bin = os.path.join(_BOT_BASE, "bot-bin")
         deno = os.path.join(deno_bin, "deno")
         os.makedirs(deno_bin, exist_ok=True)
         if not os.path.isfile(deno):
@@ -379,7 +584,7 @@ def _ensure_pot_helper():
             os.chmod(deno, 0o755)
         os.environ["PATH"] = deno_bin + os.pathsep + os.environ.get("PATH", "")
         src_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pot-server")
-        pot_dir = os.path.expanduser("~/pot-server")
+        pot_dir = POT_SERVER_HOME
         if not os.path.isfile(os.path.join(pot_dir, "build", "generate_once.js")):
             shutil.copytree(src_dir, pot_dir, dirs_exist_ok=True)
         if not os.path.isdir(os.path.join(pot_dir, "node_modules")):

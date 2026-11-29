@@ -1,8 +1,13 @@
 #!/bin/bash
-# تشغيل بوتات وليد: بوت الفيديوهات + بوت الوظايف في عملية واحدة (الخطة المجانية)
+# تشغيل بوتات وليد: الفيديوهات + الوظايف + الترجمة + الاستيكرز في عملية واحدة (الخطة المجانية)
 # + تجهيز مساعد يوتيوب (PO-token) لو لسه مش متجهز
 set -x
-DENO_BIN="$HOME/.local/bin"
+
+# هوم المستخدم على الاستضافة للقراءة فقط، فبنشتغل من /data (قابل للكتابة)
+BASE_DIR=/data
+if [ ! -d "$BASE_DIR" ] || [ ! -w "$BASE_DIR" ]; then BASE_DIR="$HOME"; fi
+
+DENO_BIN="$BASE_DIR/bot-bin"
 export PATH="$DENO_BIN:$PATH"
 
 if [ ! -x "$DENO_BIN/deno" ]; then
@@ -13,7 +18,7 @@ if [ ! -x "$DENO_BIN/deno" ]; then
     || echo "WARN: deno setup failed - youtube may stay blocked"
 fi
 
-POT_DIR="$HOME/pot-server"
+POT_DIR="$BASE_DIR/pot-server"
 if [ -f "pot-server/build/generate_once.js" ] && [ ! -f "$POT_DIR/build/generate_once.js" ]; then
   mkdir -p "$POT_DIR"
   cp -r pot-server/* "$POT_DIR"/

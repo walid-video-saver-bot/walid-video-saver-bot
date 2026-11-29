@@ -261,7 +261,7 @@ def run_subtitle_bot():
     ))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_other))
     print("بوت الترجمة شغال ✅")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=())
 
 
 if __name__ == "__main__":

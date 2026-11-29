@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-بوت الاستيكرز: ابعتله صورة وهو يحوّلها لاستيكر 512×512 ويضيفه لباكدج خاصة بيك.
+بوت الاستيكرز: ابعتله صورة وهو يحوّلها لاستيكر 512×512.
+الإضافة لباكدج تيليجرام اختيارية: زرار صريح تحت كل استيكر، مع توضيح إن لينك الباكدج يقدر يشوفه أي حد معاه.
 بيشتغل في ثريد جوه نفس عملية بوت التحميل (خطة الاستضافة المجانية).
 """
 
@@ -13,8 +14,10 @@ import uuid
 from telegram import InputSticker, Update
 from telegram.constants import StickerFormat
 from telegram.error import BadRequest
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -60,7 +63,8 @@ def _cutout_mark(chat_id):
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً 👋 أنا بوت الاستيكرز.\n"
-        "ابعتلي أي صورة وأنا أشيل خلفيتها وأحوّلهالك لاستيكر وأضيفه للباكدج الخاصة بيك 🎨\n"
+        "ابعتلي أي صورة وأنا أشيل خلفيتها وأحوّلهالك لاستيكر 🎨\n"
+        "ولو عجبك وحبيت تحتفظ بيه في باكدج على تيليجرام، هتلاقي زرار تحته بيضيفه بموافقتك.\n"
         "(عشان أشيل الخلفية، الصورة بتتبعت لسيرفر معالجة مخصوص لده ومش بتتحفظ ولا بتتشارك.)"
     )
 
@@ -78,13 +82,10 @@ async def _safe_edit(message, text):
 STICKER_EMOJIS = ["🔥", "😂", "❤️"]
 
 
-async def _ensure_sticker_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, webp_path: str) -> str:
+async def _ensure_sticker_pack(user, context: ContextTypes.DEFAULT_TYPE, data: bytes) -> str:
     """نضيف الاستيكر لباكدج اليوزر، وننشئها أول مرة. بترجع لينك الباكدج أو ''."""
-    user = update.effective_user
     bot_user = await context.bot.get_me()
     name = f"pack_{user.id}_by_{bot_user.username}"
-    with open(webp_path, "rb") as f:
-        data = f.read()
     link = f"t.me/addstickers/{name}"
     try:
         await context.bot.add_sticker_to_set(
@@ -95,10 +96,7 @@ async def _ensure_sticker_pack(update: Update, context: ContextTypes.DEFAULT_TYP
     except BadRequest as e:
         msg = str(e).lower()
         if "too much" in msg or "full" in msg:
-            await update.message.reply_text(
-                "الباكدج بتاعتك مليانة (120 استيكر) 🙂 امسح شوية منها وابعت تاني."
-            )
-            return ""
+            return "FULL"
         if "invalid" not in msg:
             raise
     # الباكدج لسه مش موجودة: ننشئها بأول استيكر
@@ -112,7 +110,7 @@ async def _ensure_sticker_pack(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """صورة (مضغوطة أو كملف) -> استيكر WebP + إضافة للباكدج."""
+    """صورة (مضغوطة أو كملف) -> استيكر WebP، والإضافة للباكدج بزرار اختياري."""
     message = update.message
     if message is None:
         return
@@ -150,14 +148,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(make_sticker, cut_png or src, webp)
         note = " من غير خلفية ✨" if cut_ok else ""
         with open(webp, "rb") as f:
-            await message.reply_sticker(f)
-        try:
-            link = await _ensure_sticker_pack(update, context, webp)
-            if link:
-                await _safe_edit(status, f"تم ✅ الاستيكر{note} فوق، وضفته كمان للباكدج بتاعتك: {link}")
-        except Exception as e:
-            print(f"sticker pack add failed: {e}")
-            await _safe_edit(status, f"تم ✅ الاستيكر{note} فوق. (معرفتش أضيفه للباكدج المرة دي)")
+            await message.reply_sticker(
+                f,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("ضيفه للباكدج بتاعتك 📦", callback_data="pack_add")
+                ]]),
+            )
+        await _safe_edit(status, f"تم ✅ الاستيكر{note} فوق. لو عجبك، دوس الزرار اللي تحته عشان تضيفه لباكدجك.")
     except Exception as e:
         print(f"sticker convert failed: {e}")
         try:
@@ -172,6 +169,33 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 pass
 
+async def handle_pack_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """زرار صريح من اليوزر: ضيف الاستيكر ده لباكدج تيليجرام بتاعته، مع توضيح إن اللينك يشوفه أي حد معاه."""
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    user = update.effective_user
+    sticker = query.message.sticker
+    if sticker is None:
+        await query.answer("مش قادر ألاقي الاستيكر ده 🙁", show_alert=True)
+        return
+    try:
+        tg_file = await context.bot.get_file(sticker.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+        link = await _ensure_sticker_pack(user, context, data)
+        if link == "FULL":
+            await query.answer("الباكدج بتاعتك مليانة (120 استيكر) 🙂 امسح شوية منها وجرب تاني.", show_alert=True)
+            return
+        await query.answer("اتضاف للباكدج ✅")
+        await query.message.reply_text(
+            f"ضفته لباكدجك ✅ {link}\n"
+            "خد بالك: لينك الباكدج ده أي حد معاه يقدر يشوف الاستيكرز اللي فيها، فشاركه بس مع ناس واثق فيهم."
+        )
+    except Exception as e:
+        print(f"sticker pack add failed: {e}")
+        await query.answer("معرفتش أضيفه للباكدج المرة دي 😕 جرب تاني.", show_alert=True)
+
+
 async def handle_other(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message:
         await update.message.reply_text("ابعتلي صورة وأنا أحوّلهالك لاستيكر 🙂")
@@ -183,12 +207,13 @@ def run_sticker_bot():
         return
     app = ApplicationBuilder().token(STICKER_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(CallbackQueryHandler(handle_pack_add, pattern="^pack_add$"))
     app.add_handler(MessageHandler(
         (filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND, handle_photo
     ))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_other))
     print("بوت الاستيكرز شغال ✅")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=())
 
 
 if __name__ == "__main__":

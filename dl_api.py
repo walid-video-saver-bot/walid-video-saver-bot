@@ -12,7 +12,8 @@ Start it by importing it (it starts a daemon thread), or run it alone:
     python dl_api.py
 
 Env:
-    DL_KEY   shared secret, required. Requests must send it as ?k= or X-Key.
+    DL_KEY   shared secret, required. Requests send it in the X-Key header
+             (or Authorization: Bearer). It is never read from the URL.
     PORT     port to listen on (FadeHost sets it, default 8080)
 """
 
@@ -24,7 +25,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 
 KEY = (os.environ.get("DL_KEY") or "").strip()
 PORT = int(os.environ.get("PORT") or "8080")
@@ -134,13 +135,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _key_ok(self):
+        """The key travels in a header only, never in the URL, so it cannot
+        end up in an access log or a referrer."""
         if not KEY:
             return False
-        given = ""
-        q = parse_qs(urlparse(self.path).query)
-        if "k" in q:
-            given = q["k"][0]
-        given = given or (self.headers.get("X-Key") or "")
+        given = (self.headers.get("X-Key") or "").strip()
+        if not given:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                given = auth[7:].strip()
         return hmac.compare_digest(given, KEY)
 
     def do_GET(self):

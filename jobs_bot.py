@@ -197,7 +197,7 @@ def run_jobs_bot():
 
     app.job_queue.run_repeating(check_new_jobs, interval=CHECK_INTERVAL, first=300)
     print("بوت الوظايف شغال دلوقتي ✅")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=())
 
 
 if __name__ == "__main__":

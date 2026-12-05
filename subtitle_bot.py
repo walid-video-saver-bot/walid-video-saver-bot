@@ -57,9 +57,10 @@ def _first_url(text):
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "أهلاً 👋 أنا بوت ترجمة الفيديوهات.\n"
-        "ابعتلي ملف فيديو إنجليزي (حتى 20 ميجابايت) أو لينك فيديو (تيك توك، إنستجرام، "
-        "إكس، فيسبوك...) وأنا هسمع الكلام وأترجمه بالذكاء الاصطناعي وأرجعهولك "
+        "ابعتلي ملف فيديو (حتى 20 ميجابايت) أو لينك فيديو (تيك توك، إنستجرام، "
+        "إكس، فيسبوك...) وأنا أترجمه بالذكاء الاصطناعي وأرجعهولك "
         "بترجمة عربي محروقة على الفيديو، ومعاه ملف الترجمة كمان 📄\n"
+        "لو الفيديو فيه ترجمة جاهزة (subtitles) هستخدمها هي وأترجمها لعربي.\n"
         "اللينك بيشتغل لحد 10 دقايق فيديو."
     )
 
@@ -85,7 +86,8 @@ async def send_action_loop(chat, stop_event: asyncio.Event, action=ChatAction.UP
 PRIVACY_NOTICE = (
     "قبل أول ترجمة، ثانية واحدة 🙏\n"
     "عشان أحط ترجمة عربي على الفيديو:\n"
-    "• الصوت بيتبعت لخدمة Deepgram عشان تسمع الكلام وتفرّغه نص.\n"
+    "• الصوت بيتبعت لخدمة Deepgram عشان تسمع الكلام وتفرّغه نص "
+    "(ولو الفيديو فيه ترجمة جاهزة هستخدمها بدل الصوت).\n"
     "• النص بيتبعت لخدمة ترجمة بالذكاء الاصطناعي (ولو مش متاحة، جوجل ترجمة).\n"
     "فخلي الفيديوهات عادية: متبعتش حاجة خاصة أو فيها معلومات حساسة.\n\n"
     "دوس ✅ تحت وهيبدأ ترجمة الفيديو اللي بعته على طول."
@@ -202,8 +204,56 @@ def _probe_link(url):
     raise LinkError(video_bot.friendly_download_error(last_err, url))
 
 
+def _pick_sub_langs(info):
+    """لغات الترجمة الجاهزة المتاحة للفيديو: إنجليزي لو موجود، وإلا أول لغة ترجمة يدوية."""
+    subs = (info or {}).get("subtitles") or {}
+    auto = (info or {}).get("automatic_captions") or {}
+    manual = list(subs.keys())
+    for pref in ("en", "en-US", "en-GB", "en-orig"):
+        for key in manual:
+            if key.lower() == pref.lower():
+                return [key]
+    for key in manual:
+        if key.lower().startswith("en"):
+            return [key]
+    if manual:
+        return [manual[0]]
+    for key in auto.keys():
+        if key.lower().startswith("en"):
+            return [key]
+    return []
+
+
+def _grab_subs(url, work_dir, info):
+    """ينزّل ملف الترجمة الجاهز للفيديو (لو موجود) ويرجّع مساره."""
+    import video_bot
+
+    langs = _pick_sub_langs(info)
+    if not langs:
+        return None
+    opts_extra = {
+        "skip_download": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": langs,
+        "subtitlesformat": "srt/vtt/best",
+        "outtmpl": os.path.join(work_dir, "subs.%(ext)s"),
+    }
+    for _client, opts in video_bot._opts_with_client(opts_extra, url):
+        try:
+            with video_bot.yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except Exception as e:
+            print(f"subtitle: subs fetch failed ({langs}): {e}")
+            continue
+        for name in sorted(os.listdir(work_dir)):
+            if name.startswith("subs.") and name.lower().endswith((".srt", ".vtt")):
+                return os.path.join(work_dir, name)
+    return None
+
+
 async def _download_link(url, work_dir, hb_state):
-    """ينزّل فيديو اللينك على السيرفر ويرجّع مساره (بحد أقصى 10 دقايق)."""
+    """ينزّل فيديو اللينك على السيرفر ويرجّع (مسار الفيديو، مسار ملف الترجمة أو None)."""
     import video_bot
 
     def note(text):
@@ -222,6 +272,16 @@ async def _download_link(url, work_dir, hb_state):
                 f"{MAX_LINK_SECONDS // 60} دقايق على السيرفر ده 📏\n"
                 "ابعت فيديو أقصر أو جزء منه."
             )
+        subs_path = None
+        if _pick_sub_langs(info):
+            note("بلاقي ترجمة جاهزة على الفيديو... 📝")
+            try:
+                subs_path = await asyncio.wait_for(
+                    asyncio.to_thread(_grab_subs, url, work_dir, info), timeout=180
+                )
+            except Exception as e:
+                print(f"subtitle: subs grab skipped: {e}")
+                subs_path = None
         title = (info.get("title") or "").strip()
         note(("بنزّل الفيديو: " + title[:60] + " ⬇️") if title else "بنزّل الفيديو... ⬇️")
         path = await asyncio.wait_for(
@@ -230,7 +290,7 @@ async def _download_link(url, work_dir, hb_state):
         )
         if os.path.getsize(path) > MAX_LINK_BYTES:
             raise LinkError("الفيديو نزل بس حجمه كبير أوي على السيرفر ده 📦 جرب فيديو أقصر.")
-        return path
+        return path, subs_path
     except asyncio.TimeoutError:
         raise LinkError("التنزيل خد وقت أطول من اللازم ⏱️ جرب فيديو أقصر أو تاني بعد شوية.")
     finally:
@@ -277,16 +337,18 @@ async def _process_subtitle(chat, status, file_id, size, context, link=None):
     try:
         if link:
             try:
-                input_path = await _download_link(link, work_dir, hb_state)
+                input_path, subs_path = await _download_link(link, work_dir, hb_state)
             except LinkError as e:
                 await _safe_edit(status, e.user_message)
                 return
         else:
+            subs_path = None
             tg_file = await context.bot.get_file(file_id)
             input_path = os.path.join(work_dir, "input_video.mp4")
             await tg_file.download_to_drive(input_path)
 
         stage_texts = {
+            "subs": "بشوف لو الفيديو فيه ترجمة جاهزة أستخدمها... 📝",
             "extract": "بطلّع الصوت وبنقّيه من الضوضاء... 🎬",
             "transcribe": "بسمع الكلام وبفرّغه إنجليزي... 🎧",
             "translate": "بترجم بالعربي بالذكاء الاصطناعي... 🤖",
@@ -302,7 +364,7 @@ async def _process_subtitle(chat, status, file_id, size, context, link=None):
         try:
             out_path, srt_path = await asyncio.wait_for(
                 asyncio.to_thread(
-                    subtitle_pipeline.subtitle_video, input_path, work_dir, on_stage
+                    subtitle_pipeline.subtitle_video, input_path, work_dir, on_stage, subs_path
                 ),
                 timeout=1800,
             )

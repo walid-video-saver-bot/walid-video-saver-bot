@@ -131,8 +131,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # One request per connection: an unread body would otherwise be parsed
+        # as the next request line and answered with 501.
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+        self.close_connection = True
 
     def _key_ok(self):
         """The key travels in a header only, never in the URL, so it cannot
@@ -157,17 +161,22 @@ class Handler(BaseHTTPRequestHandler):
         if urlparse(self.path).path != "/resolve":
             self._send(404, {"status": "error", "code": "not_found"})
             return
-        if not self._key_ok():
-            self._send(401, {"status": "error", "code": "unauthorized"})
-            return
+        # Read the body first, whatever we answer, so nothing is left in the
+        # socket to corrupt the next request on this connection.
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if length <= 0 or length > MAX_BODY:
+        if length > MAX_BODY:
+            self._send(413, {"status": "error", "code": "bad_body"})
+            return
+        raw = self.rfile.read(length) if length > 0 else b""
+        if not self._key_ok():
+            self._send(401, {"status": "error", "code": "unauthorized"})
+            return
+        if not raw:
             self._send(400, {"status": "error", "code": "bad_body"})
             return
-        raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8", "replace"))
             url = str(data.get("url") or "").strip()

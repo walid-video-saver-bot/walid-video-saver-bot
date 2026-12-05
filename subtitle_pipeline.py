@@ -189,14 +189,17 @@ def transcribe(audio_path):
 
 
 ANALYZE_SYSTEM = (
-    "You analyze English video transcripts for a subtitle translator. "
+    "You analyze video subtitle or transcript lines for a subtitle translator. "
+    "The lines may be in English or in another language. "
     "Reply with ONLY a JSON object, no other text: "
     '{"domain": "<short topic in English>", "terms": ["<key technical or specialized term>", ...]} '
-    "Include at most 12 terms: domain-specific words or names a general translator might get wrong."
+    "Include at most 12 terms: domain-specific words or names a general translator might get wrong. "
+    "Write the terms in the language they appear in the lines."
 )
 
 CHUNK_SYSTEM = (
-    "You are a professional English-to-Arabic subtitle translator. "
+    "You are a professional subtitle translator into Arabic. "
+    "The source lines may be English or another language: detect it and translate faithfully from it. "
     "Translate the numbered lines into natural Modern Standard Arabic (فصحى مبسطة) for subtitles: "
     "context-aware and idiomatic, never word-for-word. "
     "Keep each translated line under about 42 Arabic characters when possible (subtitle reading speed). "
@@ -206,7 +209,7 @@ CHUNK_SYSTEM = (
 )
 
 REVIEW_SYSTEM = (
-    "You are a senior Arabic subtitle reviewer. You get numbered lines with the English source and the Arabic translation. "
+    "You are a senior Arabic subtitle reviewer. You get numbered lines with the source line (any language) and the Arabic translation. "
     "Fix literal translation, wrong or inconsistent terminology (use the provided glossary exactly), "
     "grammar mistakes, and over-long lines (about 42 Arabic characters max when possible). "
     "Reply with ONLY the final numbered Arabic lines, same numbering, including lines that were already fine."
@@ -362,11 +365,11 @@ def _llm_review_batch(pairs, domain, glossary):
     return None
 
 
-def _translate_one(text):
-    """يترجم جملة إنجليزي لعربي بالـ endpoint المجاني بتاع جوجل."""
+def _translate_one(text, source_lang="en"):
+    """يترجم جملة لعربي بالـ endpoint المجاني بتاع جوجل (sl=auto لأي لغة غير إنجليزي)."""
     resp = requests.get(
         GT_URL,
-        params={"client": "gtx", "sl": "en", "tl": "ar", "dt": "t", "q": text},
+        params={"client": "gtx", "sl": source_lang or "auto", "tl": "ar", "dt": "t", "q": text},
         headers=HTTP_HEADERS,
         timeout=30,
     )
@@ -381,9 +384,10 @@ LLM_CONTEXT_LINES = 3     # أسطر سابقة بتتبعت كسياق بس
 LLM_REVIEW_BATCH = 30     # سطر في كل طلب مراجعة
 
 
-def translate_utterances(utterances):
+def translate_utterances(utterances, source_lang="en"):
     """يضيف مفتاح 'ar' لكل جملة: تحليل الموضوع + قاموس ويكيبيديا + ترجمة بالسياق + مراجعة أخيرة.
-    جوجل احتياطي أخير لأي سطر ناقص. لو كل الخدمات وقعت يوقف برسالة واضحة."""
+    جوجل احتياطي أخير لأي سطر ناقص. لو كل الخدمات وقعت يوقف برسالة واضحة.
+    source_lang بيتبعت لجوجل بس (الذكاء الاصطناعي بيكتشف اللغة لوحده)."""
     used_llm = False
     texts = [u["text"] for u in utterances]
 
@@ -414,7 +418,7 @@ def translate_utterances(utterances):
         if u.get("ar"):
             continue
         try:
-            u["ar"] = _translate_one(u["text"])
+            u["ar"] = _translate_one(u["text"], source_lang)
             failures = 0
         except Exception as e:
             print(f"subtitle: translate failed for one line: {e}")
@@ -442,6 +446,150 @@ def translate_utterances(utterances):
     else:
         print("subtitle: translation via Google fallback")
     return utterances
+
+
+# ============================================================
+#  الترجمات الجاهزة: مسار ترجمة مدمج في الفيديو أو ملف ترجمة جانبي
+#  (لو الفيديو فيه ترجمة، بنستخدمها بدل ما نعتمد على الصوت)
+# ============================================================
+
+# صيغ الترجمة النصية اللي بنقدر نقراها (الترجمات المصوّرة زي PGS/DVD مش بتنفع)
+TEXT_SUB_CODECS = {
+    "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
+    "microdvd", "subviewer", "subviewer1", "jacosub", "sami", "realtext",
+    "stl", "vplayer", "eia_608",
+}
+
+_TS_RE = re.compile(
+    r"(\d{1,2}):(\d{2})(?::(\d{2}))?[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2})(?::(\d{2}))?[,.](\d{1,3})"
+)
+_CUE_TAG_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}")
+_CUE_ENTITIES = {
+    "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"',
+    "&#39;": "'", "&apos;": "'", "&nbsp;": " ",
+}
+
+
+def _cue_seconds(h, m, s, ms):
+    return int(h or 0) * 3600 + int(m) * 60 + int(s or 0) + int(ms.ljust(3, "0")) / 1000.0
+
+
+def _clean_cue_text(text):
+    text = _CUE_TAG_RE.sub("", text)
+    for k, v in _CUE_ENTITIES.items():
+        text = text.replace(k, v)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_subtitle_text(raw):
+    """يقرأ SRT أو WebVTT ويرجّع [{'start','end','text'}].
+    بيتعامل مع تكرار يوتيوب التلقائي (كيوهات متتابعة بنفس السطر أو بزيادة كلمة)."""
+    if not raw:
+        return []
+    raw = raw.replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n")
+    cues = []
+    for block in re.split(r"\n{2,}", raw):
+        lines = block.split("\n")
+        m, ts_line = None, None
+        for i, line in enumerate(lines):
+            m = _TS_RE.search(line)
+            if m:
+                ts_line = i
+                break
+        if not m:
+            continue
+        start = _cue_seconds(m.group(1), m.group(2), m.group(3), m.group(4))
+        end = _cue_seconds(m.group(5), m.group(6), m.group(7), m.group(8))
+        text = _clean_cue_text(" ".join(lines[ts_line + 1:]))
+        if text and end > start:
+            cues.append({"start": start, "end": end, "text": text})
+    merged = []
+    for cue in cues:
+        if merged:
+            prev = merged[-1]
+            same = cue["text"] == prev["text"]
+            grown = cue["text"].startswith(prev["text"]) and abs(cue["start"] - prev["end"]) < 0.4
+            shrank = prev["text"].endswith(cue["text"]) and abs(cue["start"] - prev["end"]) < 0.4
+            if same or grown or shrank:
+                prev["end"] = max(prev["end"], cue["end"])
+                if len(cue["text"]) > len(prev["text"]):
+                    prev["text"] = cue["text"]
+                continue
+        merged.append(dict(cue))
+    return merged
+
+
+def read_streams(ffmpeg, video_path):
+    """يقرأ مسارات الفيديو من ffmpeg نفسه (من غير ffprobe): صوت؟ ترجمات مدمجة إيه؟"""
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", video_path],
+            capture_output=True, text=True, timeout=120,
+        )
+    except Exception as e:
+        print(f"subtitle: stream probe failed: {e}")
+        return {"has_audio": False, "subs": []}
+    text = (result.stderr or "") + (result.stdout or "")
+    info = {"has_audio": False, "subs": []}
+    pattern = re.compile(
+        r"Stream #\d+:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?: (Audio|Subtitle|Video): ([A-Za-z0-9_]+)"
+    )
+    for m in pattern.finditer(text):
+        index = int(m.group(1))
+        lang = (m.group(2) or "").strip().lower()
+        kind = m.group(3)
+        codec = m.group(4).lower()
+        if kind == "Audio":
+            info["has_audio"] = True
+        elif kind == "Subtitle":
+            info["subs"].append({"index": index, "lang": lang, "codec": codec})
+    return info
+
+
+def extract_embedded_subtitle(ffmpeg, video_path, stream_index, out_path):
+    """يطلّع مسار ترجمة مدمج كملف SRT. يرجّع المسار أو None."""
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", video_path, "-map", "0:%s" % stream_index, "-c:s", "srt", out_path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except Exception as e:
+        print(f"subtitle: embedded subtitle extract failed: {e}")
+        return None
+    if result.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+        print(f"subtitle: embedded subtitle extract failed: {(result.stderr or '')[-300:]}")
+        return None
+    return out_path
+
+
+def find_subtitle_lines(ffmpeg, video_path, work_dir, subtitle_path=None, streams=None):
+    """يدوّر على ترجمة جاهزة: ملف جانبي الأول، وبعده مسار مدمج.
+    يرجّع (utterances, source_lang) أو (None, None)."""
+    info = streams or read_streams(ffmpeg, video_path)
+    candidate, lang = None, None
+    if subtitle_path and os.path.isfile(subtitle_path) and os.path.getsize(subtitle_path) > 0:
+        candidate = subtitle_path
+    else:
+        for sub in info.get("subs") or []:
+            if sub.get("codec") not in TEXT_SUB_CODECS:
+                continue
+            out = os.path.join(work_dir, "embedded_%s.srt" % sub["index"])
+            if extract_embedded_subtitle(ffmpeg, video_path, sub["index"], out):
+                candidate, lang = out, sub.get("lang") or None
+                break
+    if not candidate:
+        return None, None
+    try:
+        with open(candidate, encoding="utf-8", errors="replace") as f:
+            lines = parse_subtitle_text(f.read())
+    except Exception as e:
+        print(f"subtitle: subtitle file read failed: {e}")
+        return None, None
+    if not lines:
+        return None, None
+    print(f"subtitle: using existing subtitles ({len(lines)} lines) from {os.path.basename(candidate)}")
+    return lines, (lang or None)
 
 
 def _srt_time(seconds):
@@ -487,9 +635,10 @@ def burn_subtitles(ffmpeg, video_path, srt_path, out_path):
     return out_path
 
 
-def subtitle_video(video_path, work_dir, status_cb=None):
-    """الخط كله: فيديو إنجليزي -> (فيديو عليه ترجمة عربي، ملف srt).
-    status_cb بتتنده باسم كل مرحلة: extract / transcribe / translate / burn."""
+def subtitle_video(video_path, work_dir, status_cb=None, subtitle_path=None):
+    """الخط كله: فيديو -> (فيديو عليه ترجمة عربي، ملف srt).
+    لو الفيديو فيه ترجمة جاهزة (مسار مدمج أو ملف subtitle_path) بنستخدمها بدل الصوت.
+    status_cb بتتنده باسم كل مرحلة: subs / extract / transcribe / translate / burn."""
     def stage(name):
         if status_cb:
             try:
@@ -505,12 +654,31 @@ def subtitle_video(video_path, work_dir, status_cb=None):
     srt_path = os.path.join(work_dir, "arabic.srt")
     out_path = os.path.join(work_dir, "subtitled.mp4")
 
-    stage("extract")
-    extract_audio(ffmpeg, video_path, audio_path)
-    stage("transcribe")
-    utterances = transcribe(audio_path)
+    stage("subs")
+    streams = read_streams(ffmpeg, video_path)
+    utterances, source_lang = find_subtitle_lines(
+        ffmpeg, video_path, work_dir, subtitle_path=subtitle_path, streams=streams
+    )
+    if utterances:
+        print("subtitle: source is the video's own subtitles")
+    else:
+        if not streams.get("has_audio"):
+            raise SubtitleError(
+                "الفيديو ده مفيهوش صوت ولا ترجمة جاهزة، فمفيش حاجة أترجمها 😕 "
+                "ابعت فيديو فيه كلام أو ترجمة."
+            )
+        stage("extract")
+        extract_audio(ffmpeg, video_path, audio_path)
+        stage("transcribe")
+        utterances = transcribe(audio_path)
+        source_lang = "en"
     stage("translate")
-    translate_utterances(utterances)
+    if (source_lang or "").lower().startswith("ar"):
+        print("subtitle: source subtitles are already Arabic, translation skipped")
+        for u in utterances:
+            u["ar"] = u["text"]
+    else:
+        translate_utterances(utterances, source_lang=source_lang or "auto")
     build_srt(utterances, srt_path)
     stage("burn")
     burn_subtitles(ffmpeg, video_path, srt_path, out_path)
